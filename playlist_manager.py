@@ -1,4 +1,4 @@
-"""Read Spotify playlist metadata using OAuth Authorization Code with PKCE."""
+"""Inspect or prepend to Spotify playlists using OAuth PKCE."""
 import argparse
 import base64
 from collections import Counter
@@ -18,7 +18,8 @@ import webbrowser
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 ACCOUNTS = "https://accounts.spotify.com"
 API = "https://api.spotify.com/v1"
-SCOPE = "playlist-read-private"
+READ_SCOPE = "playlist-read-private"
+WRITE_SCOPE = READ_SCOPE + " playlist-modify-public playlist-modify-private"
 
 
 def pkce_challenge(verifier):
@@ -26,21 +27,32 @@ def pkce_challenge(verifier):
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
-def playlist_id(value):
-    if value.startswith("spotify:playlist:"):
-        value = value.removeprefix("spotify:playlist:")
+def spotify_id(value, kind):
+    prefix = f"spotify:{kind}:"
+    if value.startswith(prefix):
+        value = value.removeprefix(prefix)
     elif value.startswith("https://"):
         url = urlsplit(value)
         parts = url.path.strip("/").split("/")
-        if url.netloc != "open.spotify.com" or len(parts) != 2 or parts[0] != "playlist":
-            raise ValueError("Expected a Spotify playlist link.")
+        if url.netloc != "open.spotify.com" or len(parts) != 2 or parts[0] != kind:
+            raise ValueError(f"Expected a Spotify {kind} link.")
         value = parts[1]
     if not re.fullmatch(r"[A-Za-z0-9]{22}", value):
-        raise ValueError("Expected a 22-character Spotify playlist ID, URI or URL.")
+        raise ValueError(f"Expected a 22-character Spotify {kind} ID, URI or URL.")
     return value
 
 
-def request_json(url, *, token=None, form=None):
+def playlist_id(value):
+    return spotify_id(value, "playlist")
+
+
+def track_id(value):
+    return spotify_id(value, "track")
+
+
+def request_json(url, *, token=None, form=None, payload=None):
+    if form is not None and payload is not None:
+        raise ValueError("Choose either form or JSON data.")
     headers = {"Accept": "application/json"}
     data = None
     if token:
@@ -48,6 +60,9 @@ def request_json(url, *, token=None, form=None):
     if form is not None:
         data = urlencode(form).encode("ascii")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
     try:
         with urlopen(Request(url, data=data, headers=headers), timeout=30) as response:
             return json.load(response)
@@ -63,7 +78,7 @@ def request_json(url, *, token=None, form=None):
         raise RuntimeError(f"Network request failed: {exc.reason}") from None
 
 
-def authorize(client_id):
+def authorize(client_id, scope=READ_SCOPE):
     verifier = secrets.token_urlsafe(64)
     state = secrets.token_urlsafe(32)
     result = {}
@@ -96,7 +111,7 @@ def authorize(client_id):
         "client_id": client_id,
         "response_type": "code",
         "redirect_uri": REDIRECT_URI,
-        "scope": SCOPE,
+        "scope": scope,
         "state": state,
         "code_challenge_method": "S256",
         "code_challenge": pkce_challenge(verifier),
@@ -104,7 +119,7 @@ def authorize(client_id):
     url = f"{ACCOUNTS}/authorize?{query}"
     with HTTPServer(("127.0.0.1", 8888), Callback) as server:
         server.timeout = 1
-        print("Authorize read-only playlist access in your browser:", file=sys.stderr)
+        print(f"Authorize playlist access ({scope}) in your browser:", file=sys.stderr)
         print(url, file=sys.stderr)
         webbrowser.open(url)
         deadline = time.monotonic() + 180
@@ -164,17 +179,80 @@ def print_report(items):
     print(f"Total items: {sum(counts.values())}")
 
 
+def track_identifiers(track):
+    """IDs available on a catalog item, including the original if relinked."""
+    return {value for value in (track.get("uri"), track.get("id"),
+                               (track.get("linked_from") or {}).get("uri"),
+                               (track.get("linked_from") or {}).get("id")) if value}
+
+
+def matches_track(entry, identifiers):
+    track = entry.get("item", entry.get("track")) or {}
+    return bool(track_identifiers(track) & identifiers)
+
+
+def prepend(playlist, identifier, token, *, dry_run=False):
+    uri = f"spotify:track:{identifier}"
+    track = request_json(f"{API}/tracks/{identifier}", token=token)
+    target = request_json(f"{API}/playlists/{playlist}", token=token)
+    identifiers = track_identifiers(track) | {identifier, uri}
+    _, _, title, artists, url = describe({"item": track})
+    print(f"Track: {artists} — {title}")
+    print(f"Track URL: {url}")
+    print(f"Playlist: {target.get('name') or playlist}")
+    print(f"Playlist URL: https://open.spotify.com/playlist/{playlist}")
+    print("Position: 0 (top)")
+    if any(matches_track(entry, identifiers) for entry in playlist_items(playlist, token)):
+        print("Track already exists in this playlist. Nothing changed.")
+        return
+    if dry_run:
+        print("Dry run: nothing changed.")
+        return
+    try:
+        answer = input("Add this track at the top? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Cancelled. Nothing changed.")
+        return
+    # Spotify interprets position as a zero-based index. Do not retry POST
+    # automatically: a timeout can occur after the server has committed it.
+    endpoint = f"{API}/playlists/{playlist}/items"
+    try:
+        response = request_json(endpoint, token=token,
+                                payload={"uris": [uri], "position": 0})
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise RuntimeError(f"Add not confirmed: {exc} Inspect the playlist before retrying.") from None
+    print(f"Spotify accepted the addition (snapshot: {response.get('snapshot_id', 'unknown')}).")
+    try:
+        first = request_json(endpoint + "?limit=1", token=token)["items"]
+    except (RuntimeError, OSError, ValueError, KeyError) as exc:
+        raise RuntimeError(f"Addition accepted but verification failed: {exc}. Check Spotify.") from None
+    if not first or not matches_track(first[0], identifiers):
+        raise RuntimeError("Addition accepted but first item did not match. Check Spotify; do not retry blindly.")
+    print("Verified: the track is now at the top.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("playlist", help="Playlist URL, URI or ID")
+    parser.add_argument("--prepend", metavar="TRACK", help="Track URL, URI or ID to insert at the top")
+    parser.add_argument("--dry-run", action="store_true", help="Preview prepend with read-only permissions")
     args = parser.parse_args(argv)
+    if args.dry_run and not args.prepend:
+        parser.error("--dry-run requires --prepend")
     try:
         identifier = playlist_id(args.playlist)
+        selected_track = track_id(args.prepend) if args.prepend else None
         client_id = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
         if not client_id:
             raise ValueError("Set SPOTIFY_CLIENT_ID in your terminal first.")
-        token = authorize(client_id)
-        print_report(list(playlist_items(identifier, token)))
+        scope = WRITE_SCOPE if selected_track and not args.dry_run else READ_SCOPE
+        token = authorize(client_id, scope)
+        if selected_track:
+            prepend(identifier, selected_track, token, dry_run=args.dry_run)
+        else:
+            print_report(list(playlist_items(identifier, token)))
     except (ValueError, RuntimeError, OSError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
