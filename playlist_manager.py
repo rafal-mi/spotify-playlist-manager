@@ -1,4 +1,4 @@
-"""Inspect or chronologically insert into Spotify playlists using OAuth PKCE."""
+"""Inspect, insert into or chronologically sort Spotify playlists using OAuth PKCE."""
 import argparse
 import base64
 from calendar import monthrange
@@ -62,10 +62,12 @@ class SpotifyHTTPError(RuntimeError):
         self.invalid_grant = invalid_grant
 
 
-def request_json(url, *, token=None, form=None, payload=None):
+def request_json(url, *, token=None, form=None, payload=None, method=None):
     if form is not None and payload is not None:
         raise ValueError("Choose either form or JSON data.")
     headers = {"Accept": "application/json"}
+    if url.startswith(API + "/") and method in (None, "GET") and form is None and payload is None:
+        headers["Cache-Control"] = "no-cache"
     data = None
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -76,7 +78,7 @@ def request_json(url, *, token=None, form=None, payload=None):
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     try:
-        with urlopen(Request(url, data=data, headers=headers), timeout=30) as response:
+        with urlopen(Request(url, data=data, headers=headers, method=method), timeout=30) as response:
             return json.load(response)
     except HTTPError as exc:
         # Never include credentials or request bodies in error messages.
@@ -266,8 +268,10 @@ def get_access_token(client_id, scope, *, reauthorize=False):
 
 
 def playlist_items(identifier, token):
-    url = f"{API}/playlists/{identifier}/items?limit=50"
+    url = f"{API}/playlists/{identifier}/items?limit=100&additional_types=track,episode"
     seen = set()
+    count = 0
+    total = None
     while url:
         parsed = urlsplit(url)
         if parsed.scheme != "https" or parsed.netloc != "api.spotify.com":
@@ -276,8 +280,18 @@ def playlist_items(identifier, token):
             raise RuntimeError("Repeated pagination URL.")
         seen.add(url)
         page = request_json(url, token=token)
-        yield from page["items"]
+        if "offset" in page and page["offset"] != count:
+            raise RuntimeError("Unexpected playlist page offset.")
+        if "total" in page:
+            if total is not None and total != page["total"]:
+                raise RuntimeError("Playlist item count changed during pagination.")
+            total = page["total"]
+        for entry in page["items"]:
+            count += 1
+            yield entry
         url = page.get("next")
+    if total is not None and count != total:
+        raise RuntimeError("Incomplete playlist read.")
 
 
 def describe(entry):
@@ -435,27 +449,215 @@ def insert_track(playlist, identifier, token, *, dry_run=False):
     print(f"Verified: the track is at position {position} (playlist item {position + 1}).")
 
 
+def release_order(items):
+    """Desired permutation of original positions, newest known release first.
+
+    Unknown-date items stay in their original slots. Date intervals are
+    compared only when definitely disjoint. Pick the earliest original
+    eligible item to keep equal and overlapping dates stable where possible.
+    """
+    intervals = {index: release_interval(entry) for index, entry in enumerate(items)}
+    slots = [index for index, interval in intervals.items() if interval is not None]
+    remaining = slots.copy()
+    result = list(range(len(items)))
+    for slot in slots:
+        newest_lower_bound = max(intervals[index][0] for index in remaining)
+        chosen = next(index for index in remaining
+                      if intervals[index][1] >= newest_lower_bound)
+        result[slot] = chosen
+        remaining.remove(chosen)
+    return result
+
+
+def reorder_moves(desired):
+    """Generate backward moves of contiguous blocks in Spotify's coordinates.
+
+    Values are ORIGINAL positions rather than URIs, so duplicate tracks are
+    distinct occurrences. Simulate every move to keep subsequent indices valid.
+    """
+    current = list(range(len(desired)))
+    if sorted(desired) != current:
+        raise ValueError("Expected a permutation of all playlist positions.")
+    moves = []
+    position = 0
+    while position < len(current):
+        if current[position] == desired[position]:
+            position += 1
+            continue
+        start = current.index(desired[position], position + 1)
+        length = 1
+        while (start + length < len(current)
+               and current[start + length] == desired[position + length]):
+            length += 1
+        moves.append((start, position, length))
+        block = current[start:start + length]
+        del current[start:start + length]
+        current[position:position] = block
+        position += length
+    return moves
+
+
+def item_identity(entry):
+    """Stable identifiers and addition metadata for post-reorder verification."""
+    track = entry.get("item", entry.get("track")) or {}
+    return (track.get("uri") or track.get("id"), track.get("type"),
+            entry.get("added_at"), (entry.get("added_by") or {}).get("id"),
+            entry.get("is_local", track.get("is_local")))
+
+
+def playlist_snapshot(playlist, token):
+    result = request_json(f"{API}/playlists/{playlist}?fields=name,snapshot_id", token=token)
+    if not result.get("snapshot_id"):
+        raise RuntimeError("Spotify did not return a playlist snapshot ID.")
+    return result
+
+
+def verify_reorder(playlist, token, returned, expected):
+    """Verify every acknowledged move against the complete item sequence.
+
+    Playlist metadata may expose an older snapshot for a while after PUT.
+    Never use a stale GET snapshot in place of the most recent acknowledged
+    PUT snapshot. Require the exact expected item order and a stable read
+    snapshot (even if it still differs from the acknowledged write ID).
+    """
+    delays = (0, 1, 2, 4, 8, 15, 20)
+    last_difference = "snapshot changed during the read"
+    for delay in delays:
+        if delay:
+            print(f"Waiting {delay}s for Spotify's playlist read to catch up...", flush=True)
+            time.sleep(delay)
+        before = playlist_snapshot(playlist, token)["snapshot_id"]
+        actual = list(playlist_items(playlist, token))
+        after = playlist_snapshot(playlist, token)["snapshot_id"]
+        identities = [item_identity(entry) for entry in actual]
+        if before == after and identities == expected:
+            if after != returned:
+                print("Verified item order despite differing metadata snapshot; using PUT snapshot.")
+            return actual
+        if before != after:
+            last_difference = "snapshot changed during the read"
+        elif len(identities) != len(expected):
+            last_difference = f"expected {len(expected)} items, read {len(identities)}"
+        else:
+            index = next(i for i, (a, b) in enumerate(zip(identities, expected)) if a != b)
+            last_difference = f"item order or addition metadata differs at position {index + 1}"
+    raise RuntimeError(f"Spotify did not expose the expected post-reorder item order ({last_difference}); "
+                       "the last acknowledged move may already be applied.")
+
+
+def sort_playlist(playlist, token, *, apply=False):
+    target = playlist_snapshot(playlist, token)
+    snapshot = target["snapshot_id"]
+    print(f"Playlist: {target.get('name') or playlist}")
+    print(f"Playlist URL: https://open.spotify.com/playlist/{playlist}")
+    items = list(playlist_items(playlist, token))
+    if playlist_snapshot(playlist, token)["snapshot_id"] != snapshot:
+        raise RuntimeError("Playlist changed during reading. Run the check again.")
+
+    desired = release_order(items)
+    moves = reorder_moves(desired)
+    unknown = sum(release_interval(entry) is None for entry in items)
+    partial = sum(1 for entry in items if (interval := release_interval(entry))
+                  and interval[0] != interval[1])
+    print(f"Total items: {len(items)}")
+    if unknown:
+        print(f"Unknown dates: {unknown} (kept in original positions).")
+    if partial:
+        print(f"Partial dates: {partial} (overlapping ranges are not strictly ordered).")
+    if not moves:
+        print("Already sorted (newest known releases first). No changes needed.")
+        return
+
+    changed = sum(index != original for index, original in enumerate(desired))
+    print(f"Out of order: {changed} item(s) would change position; {len(moves)} reorder request(s).")
+    print("Proposed position changes (original -> new):")
+    shown = 0
+    for new, old in enumerate(desired):
+        if new == old:
+            continue
+        if shown == 15:
+            print(f"... {changed - shown} more position changes.")
+            break
+        released, _, title, artists, _ = describe(items[old])
+        print(f"  {old + 1:4} -> {new + 1:4} | {released} | {artists} — {title}")
+        shown += 1
+
+    if not apply:
+        print("Check only: nothing changed.")
+        return
+
+    try:
+        answer = input("Apply this sort without removing any items? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Cancelled. Nothing changed.")
+        return
+
+    endpoint = f"{API}/playlists/{playlist}/items"
+    completed = 0
+    current = [item_identity(entry) for entry in items]
+    try:
+        # Before the first write, check the version the user just reviewed.
+        # Subsequent writes use the latest acknowledged snapshot and a full,
+        # immediately preceding readback of the expected positions.
+        if playlist_snapshot(playlist, token)["snapshot_id"] != snapshot:
+            raise RuntimeError("Playlist changed outside this operation.")
+        for start, before, length in moves:
+            response = request_json(endpoint, token=token, method="PUT", payload={
+                "range_start": start,
+                "insert_before": before,
+                "range_length": length,
+                "snapshot_id": snapshot,
+            })
+            returned = response["snapshot_id"]
+            if not returned:
+                raise RuntimeError("Spotify did not return the new snapshot ID.")
+            completed += 1
+            block = current[start:start + length]
+            del current[start:start + length]
+            current[before:before] = block
+            actual = verify_reorder(playlist, token, returned, current)
+            snapshot = returned
+            print(f"Reordered and verified block {completed}/{len(moves)}.", flush=True)
+        expected = [item_identity(items[index]) for index in desired]
+        observed = [item_identity(entry) for entry in actual]
+        if Counter(expected) != Counter(observed):
+            raise RuntimeError("Final item count or item identities differ from the original playlist.")
+        if expected != observed or release_order(actual) != list(range(len(actual))):
+            raise RuntimeError("Final order does not match the proposed release order.")
+    except (RuntimeError, ValueError, OSError, KeyError) as exc:
+        raise RuntimeError(f"Sort not fully verified ({completed}/{len(moves)} moves acknowledged): "
+                           f"{exc} Run --check-order before trying again.") from None
+    print(f"Verified: all {len(items)} items retained, in newest-known-release order.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("playlist", help="Playlist URL, URI or ID")
-    parser.add_argument("--insert", "--prepend", dest="insert", metavar="TRACK",
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--insert", "--prepend", dest="insert", metavar="TRACK",
                         help="Track URL, URI or ID to insert by release date (newest first)")
-    parser.add_argument("--dry-run", action="store_true", help="Preview insertion with read-only permissions")
+    operation.add_argument("--check-order", action="store_true", help="Verify newest-first release order (read only)")
+    operation.add_argument("--sort", action="store_true", help="Sort by release date after confirmation")
+    parser.add_argument("--dry-run", action="store_true", help="Preview insertion or sort with read-only permissions")
     parser.add_argument("--reauthorize", action="store_true",
                         help="Ignore the cached authorization and sign in again")
     args = parser.parse_args(argv)
-    if args.dry_run and not args.insert:
-        parser.error("--dry-run requires --insert")
+    if args.dry_run and not (args.insert or args.sort):
+        parser.error("--dry-run requires --insert or --sort")
     try:
         identifier = playlist_id(args.playlist)
         selected_track = track_id(args.insert) if args.insert else None
         client_id = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
         if not client_id:
             raise ValueError("Set SPOTIFY_CLIENT_ID in your terminal first.")
-        scope = WRITE_SCOPE if selected_track and not args.dry_run else READ_SCOPE
+        scope = WRITE_SCOPE if (selected_track or args.sort) and not args.dry_run else READ_SCOPE
         token = get_access_token(client_id, scope, reauthorize=args.reauthorize)
         if selected_track:
             insert_track(identifier, selected_track, token, dry_run=args.dry_run)
+        elif args.check_order or args.sort:
+            sort_playlist(identifier, token, apply=args.sort and not args.dry_run)
         else:
             print_report(list(playlist_items(identifier, token)))
     except (ValueError, RuntimeError, OSError, KeyError) as exc:
