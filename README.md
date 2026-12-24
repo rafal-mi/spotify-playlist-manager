@@ -108,11 +108,25 @@ python3 playlist_manager.py PLAYLIST_URL --archive-year 2025
 
 The command creates a new private playlist named `Premieres 2025` after confirmation, then copies the selected tracks in newest-first order (including duplicate occurrences). If a playlist with that name already exists, it will not be overwritten. Tracks are appended in batches of at most 100; the full destination sequence is verified after each batch, and the original source order and item identities are checked at the end. New playlist items have new date-added timestamps; the original playlist retains its old addition metadata.
 
-No source playlist mutation is implemented. If creation or copying fails, inspect the archive URL before retrying; the script never retries ambiguous writes and will not automatically fill or overwrite an existing destination.
+The archive command never modifies the source playlist. If creation or copying fails, inspect the archive URL before retrying; the script never retries ambiguous writes and will not automatically fill or overwrite an existing destination.
+
+## Milestone 5 — separate a verified annual archive
+
+Only after a year archive has been created and verified, preview the separate cleanup:
+
+```bash
+python3 playlist_manager.py SOURCE_URL --split-year 2025 \
+    --archive-playlist ARCHIVE_URL --rename-to "Premieres 2026" --dry-run
+```
+
+The archive must be named `Premieres 2025` and contain the exact selected track occurrences in release-date order. The report lists each candidate and the counts for the retained yearly releases. If the proposed annual name does not match the retained years, the operation refuses to proceed. No changes are made during this preview.
+
+To apply the split, repeat without `--dry-run` and type the displayed confirmation (for example `REMOVE 124`). The existing archive is never modified. The source removal uses Spotify's URI-based DELETE endpoint in batches of no more than 100, with source snapshots and independent readback after each batch. Duplicate or ambiguous selected URI identifiers and any overlap with retained identifiers are rejected rather than risking unintended removal. The optional `--rename-to` changes the source name only after the remaining items and unchanged archive have been verified.
+
+**Removing a source occurrence loses its original date-added timestamp.** Its copied archive occurrence retains the date on which the archive was created. Avoid concurrent playlist edits. A partial failure is possible; inspect both playlists, repeat the preview using `--resume` (which requires every remaining candidate to occur in the complete archive in order), and explicitly approve any further removal. Writes are never retried automatically.
 
 ## Roadmap
 
-- Separate, explicitly approved source cleanup after independent archive verification.
 - Monitor selected artists for new releases.
 
 ## API references
@@ -124,3 +138,5 @@ No source playlist mutation is implemented. If creation or copying fails, inspec
 - [List current user's playlists](https://developer.spotify.com/personal/documentation/web-api/reference/get-a-list-of-current-users-playlists)
 - [Add playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/add-items-to-playlist)
 - [Reorder playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/reorder-or-replace-playlists-items)
+- [Remove playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/remove-items-playlist)
+- [Change playlist details](https://developer.spotify.com/personal/documentation/web-api/reference/change-playlist-details)
