@@ -1,4 +1,4 @@
-"""Inspect, insert, sort or archive Spotify playlists using OAuth PKCE."""
+"""Inspect, edit, sort or archive Spotify playlists using OAuth PKCE."""
 import argparse
 import base64
 from calendar import monthrange
@@ -79,7 +79,8 @@ def request_json(url, *, token=None, form=None, payload=None, method=None):
         headers["Content-Type"] = "application/json"
     try:
         with urlopen(Request(url, data=data, headers=headers, method=method), timeout=30) as response:
-            return json.load(response)
+            body = response.read()
+            return json.loads(body) if body else {}
     except HTTPError as exc:
         # Never include credentials or request bodies in error messages.
         hint = ""
@@ -519,7 +520,7 @@ def playlist_snapshot(playlist, token):
     return result
 
 
-def verify_reorder(playlist, token, returned, expected):
+def verify_reorder(playlist, token, returned, expected, *, method="PUT"):
     """Verify every acknowledged move against the complete item sequence.
 
     Playlist metadata may expose an older snapshot for a while after PUT.
@@ -539,7 +540,7 @@ def verify_reorder(playlist, token, returned, expected):
         identities = [item_identity(entry) for entry in actual]
         if before == after and identities == expected:
             if after != returned:
-                print("Verified item order despite differing metadata snapshot; using PUT snapshot.")
+                print(f"Verified item order despite differing metadata snapshot; using {method} snapshot.")
             return actual
         if before != after:
             last_difference = "snapshot changed during the read"
@@ -789,6 +790,170 @@ def archive_year(playlist, year, token, *, apply=False):
     print(f"Verified source: all {len(items)} original items retained, in original order.")
 
 
+def removal_uri(entry):
+    """Use only the exact, unambiguous source catalog URI for deletion."""
+    track = entry.get("item", entry.get("track")) or {}
+    uri = track.get("uri")
+    if archive_track_uri(entry) != uri or not uri:
+        return None
+    original = track.get("linked_from") or {}
+    if original.get("uri") and original["uri"] != uri:
+        return None
+    if original.get("id") and original["id"] != uri.rsplit(":", 1)[-1]:
+        return None
+    return uri
+
+
+def archive_contains_candidates(archive, selected):
+    """Verify an ordered subsequence, for explicitly resumed cleanup only."""
+    index = 0
+    for entry in archive:
+        if index < len(selected) and same_archive_order([entry], [selected[index]]):
+            index += 1
+    return index == len(selected)
+
+
+def split_plan(items, archived, year, *, resume=False):
+    selected, blocked, _unknown = archive_candidates(items, year)
+    if blocked:
+        raise RuntimeError("Some selected tracks cannot be copied or safely removed.")
+    if not archived or any((interval := release_interval(entry)) is None
+                           or interval[0].year != year or interval[1].year != year
+                           for entry in archived):
+        raise RuntimeError("The destination is empty or contains items outside the archive year.")
+    if release_order(archived) != list(range(len(archived))):
+        raise RuntimeError("The destination archive is not in release-date order.")
+    verified = (archive_contains_candidates(archived, selected) if resume
+                else same_archive_order(archived, selected))
+    if not verified:
+        raise RuntimeError("Archive does not match the selected source occurrences. No removal allowed.")
+    uris = [removal_uri(entry) for entry in selected]
+    if None in uris or len(set(uris)) != len(uris):
+        raise RuntimeError("Selected URIs are ambiguous or duplicated; refusing URI-based removal.")
+    source_ids = {id(entry) for entry in selected}
+    retained = [entry for entry in items if id(entry) not in source_ids]
+    aliases = set().union(*(track_identifiers(entry.get("item", entry.get("track")) or {})
+                            for entry in selected))
+    if any(matches_track(entry, aliases) for entry in retained):
+        raise RuntimeError("A retained item shares a removal identifier. No removal allowed.")
+    return selected, retained, uris
+
+
+def check_rename_name(playlist, token, name):
+    if any(p and p.get("id") != playlist
+           and p.get("name", "").strip().casefold() == name.strip().casefold()
+           for p in current_user_playlists(token)):
+        raise RuntimeError("Another playlist already has the requested new source name.")
+
+
+def split_year(playlist, archive, year, token, *, apply=False, rename_to=None, resume=False):
+    if playlist == archive:
+        raise ValueError("Source and archive must be different playlists.")
+    source = playlist_snapshot(playlist, token)
+    archive_info = playlist_snapshot(archive, token)
+    if archive_info.get("name") != f"Premieres {year}":
+        raise RuntimeError(f"Destination must be named Premieres {year}. No changes made.")
+    items = list(playlist_items(playlist, token))
+    archived = list(playlist_items(archive, token))
+    if (playlist_snapshot(playlist, token)["snapshot_id"] != source["snapshot_id"]
+            or playlist_snapshot(archive, token)["snapshot_id"] != archive_info["snapshot_id"]):
+        raise RuntimeError("A playlist changed during reading. Run the preview again.")
+    selected, retained, uris = split_plan(items, archived, year, resume=resume)
+    original_identities = [item_identity(entry) for entry in items]
+    archive_identities = [item_identity(entry) for entry in archived]
+
+    retained_years = Counter(str(interval[0].year) if (interval := release_interval(entry)) else "Unknown"
+                             for entry in retained)
+    if rename_to:
+        match = re.fullmatch(r"Premieres ([0-9]{4})", rename_to.strip(), re.IGNORECASE)
+        if match and retained_years and set(retained_years) != {match.group(1)}:
+            raise RuntimeError(f"The retained release years {dict(retained_years)} do not match {rename_to}.")
+        check_rename_name(playlist, token, rename_to)
+    print(f"Source: {source.get('name') or playlist} ({len(items)} items)")
+    print(f"Source URL: https://open.spotify.com/playlist/{playlist}")
+    print(f"Verified archive: {archive_info['name']} ({len(archived)} items)")
+    print(f"Archive URL: https://open.spotify.com/playlist/{archive}")
+    print(f"Remove from source: {len(uris)} archived {year} tracks.")
+    print(f"Retain in source: {len(retained)} items in their original order.")
+    for retained_year, count in sorted(retained_years.items()):
+        print(f"  Retained {retained_year}: {count}")
+    print("Archive remains untouched. Removing source occurrences loses their original date-added timestamps.")
+    if resume:
+        print("Resume mode: archive contains every remaining selected occurrence in order.")
+    if rename_to:
+        print(f"Rename source only, after verification: {rename_to}")
+    for i, entry in enumerate(selected, 1):
+        released, _, title, artists, _ = describe(entry)
+        print(f"  {i:3} | {released} | {artists} — {title}")
+    if not apply:
+        print("Dry run: nothing changed.")
+        return
+    if not uris and not rename_to:
+        print("Nothing to remove or rename.")
+        return
+    confirmation = f"REMOVE {len(uris)}" if uris else "RENAME"
+    try:
+        answer = input(f"Type {confirmation} to confirm the displayed changes: ")
+    except EOFError:
+        answer = ""
+    if answer.strip() != confirmation:
+        print("Cancelled. Nothing changed.")
+        return
+
+    if playlist_snapshot(playlist, token)["snapshot_id"] != source["snapshot_id"]:
+        raise RuntimeError("Source changed since preview. No removal attempted.")
+    if [item_identity(entry) for entry in playlist_items(playlist, token)] != original_identities:
+        raise RuntimeError("Source contents changed since preview. No removal attempted.")
+    if rename_to:
+        check_rename_name(playlist, token, rename_to)
+    snapshot = source["snapshot_id"]
+    remaining = items.copy()
+    removed = 0
+    try:
+        for i in range(0, len(uris), 100):
+            if [item_identity(entry) for entry in playlist_items(archive, token)] != archive_identities:
+                raise RuntimeError("Archive contents changed. Stopping before the next removal.")
+            batch = uris[i:i + 100]
+            batch_set = set(batch)
+            planned_remaining = [entry for entry in remaining if removal_uri(entry) not in batch_set]
+            if len(remaining) - len(planned_remaining) != len(batch):
+                raise RuntimeError("Removal plan no longer matches the expected occurrence count.")
+            result = request_json(f"{API}/playlists/{playlist}/items", token=token, method="DELETE",
+                                  payload={"items": [{"uri": uri} for uri in batch],
+                                           "snapshot_id": snapshot})
+            snapshot = result["snapshot_id"]
+            if not snapshot:
+                raise RuntimeError("Spotify did not return a removal snapshot.")
+            removed += len(batch)
+            verify_reorder(playlist, token, snapshot, [item_identity(entry) for entry in planned_remaining],
+                           method="DELETE")
+            remaining = planned_remaining
+            print(f"Removed and verified {removed}/{len(uris)} source items.", flush=True)
+        if [item_identity(entry) for entry in playlist_items(playlist, token)] != [
+            item_identity(entry) for entry in retained
+        ]:
+            raise RuntimeError("Final source contents do not match the expected retained items.")
+        if [item_identity(entry) for entry in playlist_items(archive, token)] != archive_identities:
+            raise RuntimeError("Archive contents changed during cleanup.")
+        print(f"Verified source: {len(retained)} items retained in original order.")
+        print(f"Verified archive: all {len(archived)} items unchanged.")
+        if rename_to:
+            check_rename_name(playlist, token, rename_to)
+            request_json(f"{API}/playlists/{playlist}", token=token, method="PUT",
+                         payload={"name": rename_to})
+            for delay in (0, 1, 2, 4, 8, 15, 20):
+                if delay:
+                    time.sleep(delay)
+                if playlist_snapshot(playlist, token).get("name") == rename_to:
+                    print(f"Verified source name: {rename_to}")
+                    break
+            else:
+                raise RuntimeError("Rename acknowledged but not yet visible.")
+    except (RuntimeError, ValueError, OSError, KeyError) as exc:
+        raise RuntimeError(f"Split not fully verified ({removed}/{len(uris)} removals acknowledged): {exc} "
+                           "Inspect both playlists before retrying. No archive write attempted.") from None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("playlist", help="Playlist URL, URI or ID")
@@ -798,21 +963,32 @@ def main(argv=None):
     operation.add_argument("--check-order", action="store_true", help="Verify newest-first release order (read only)")
     operation.add_argument("--sort", action="store_true", help="Sort by release date after confirmation")
     operation.add_argument("--archive-year", type=int, metavar="YEAR", help="Copy a year into a new private playlist")
-    parser.add_argument("--dry-run", action="store_true", help="Preview insertion, sort or archive with read-only permissions")
+    operation.add_argument("--split-year", type=int, metavar="YEAR", help="Remove only verified archived tracks")
+    parser.add_argument("--archive-playlist", metavar="PLAYLIST", help="Existing verified archive (required for --split-year)")
+    parser.add_argument("--rename-to", metavar="NAME", help="Rename source after verified split")
+    parser.add_argument("--resume", action="store_true", help="Resume a partial split with a complete archive")
+    parser.add_argument("--dry-run", action="store_true", help="Preview insertion, sort, archive or split with read-only permissions")
     parser.add_argument("--reauthorize", action="store_true",
                         help="Ignore the cached authorization and sign in again")
     args = parser.parse_args(argv)
-    if args.dry_run and not (args.insert or args.sort or args.archive_year is not None):
-        parser.error("--dry-run requires --insert, --sort or --archive-year")
-    if args.archive_year is not None and not 1 <= args.archive_year <= 9999:
-        parser.error("--archive-year must be between 1 and 9999")
+    if args.dry_run and not (args.insert or args.sort or args.archive_year is not None or args.split_year is not None):
+        parser.error("--dry-run requires a modifying operation")
+    for year in (args.archive_year, args.split_year):
+        if year is not None and not 1 <= year <= 9999:
+            parser.error("Year must be between 1 and 9999")
+    if args.split_year is not None and not args.archive_playlist:
+        parser.error("--split-year requires --archive-playlist")
+    if args.split_year is None and (args.archive_playlist or args.rename_to is not None or args.resume):
+        parser.error("--archive-playlist, --rename-to and --resume require --split-year")
+    if args.rename_to is not None and not args.rename_to.strip():
+        parser.error("--rename-to requires a nonempty name")
     try:
         identifier = playlist_id(args.playlist)
         selected_track = track_id(args.insert) if args.insert else None
         client_id = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
         if not client_id:
             raise ValueError("Set SPOTIFY_CLIENT_ID in your terminal first.")
-        scope = WRITE_SCOPE if (selected_track or args.sort or args.archive_year is not None) and not args.dry_run else READ_SCOPE
+        scope = WRITE_SCOPE if (selected_track or args.sort or args.archive_year is not None or args.split_year is not None) and not args.dry_run else READ_SCOPE
         token = get_access_token(client_id, scope, reauthorize=args.reauthorize)
         if selected_track:
             insert_track(identifier, selected_track, token, dry_run=args.dry_run)
@@ -820,6 +996,9 @@ def main(argv=None):
             sort_playlist(identifier, token, apply=args.sort and not args.dry_run)
         elif args.archive_year is not None:
             archive_year(identifier, args.archive_year, token, apply=not args.dry_run)
+        elif args.split_year is not None:
+            split_year(identifier, playlist_id(args.archive_playlist), args.split_year, token,
+                       apply=not args.dry_run, rename_to=args.rename_to, resume=args.resume)
         else:
             print_report(list(playlist_items(identifier, token)))
     except (ValueError, RuntimeError, OSError, KeyError) as exc:

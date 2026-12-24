@@ -576,5 +576,143 @@ class ArchiveTests(unittest.TestCase):
             archive.assert_called_with(self.source, 2025, "token", apply=True)
 
 
+class SplitTests(unittest.TestCase):
+    source = "A" * 22
+    archive = "B" * 22
+
+    def track(self, number, released):
+        return ArchiveTests.track(number, released)
+
+    def test_exact_archive_required_and_resume(self):
+        older = self.track(1, "2025-01-03")
+        newer = self.track(2, "2025-10-01")
+        retained = self.track(3, "2026-03-01")
+        selected, keep, uris = pm.split_plan([retained, newer, older], [newer, older], 2025)
+        self.assertEqual(selected, [newer, older])
+        self.assertEqual(keep, [retained])
+        self.assertEqual(len(uris), 2)
+        with self.assertRaisesRegex(RuntimeError, "Archive does not match"):
+            pm.split_plan([retained, newer, older], [newer], 2025)
+        with self.assertRaisesRegex(RuntimeError, "Archive does not match"):
+            pm.split_plan([retained, older], [newer, older], 2025)
+        self.assertEqual(pm.split_plan([retained, older], [newer, older], 2025, resume=True)[0], [older])
+        with self.assertRaisesRegex(RuntimeError, "Archive does not match"):
+            pm.split_plan([retained, newer], [older], 2025, resume=True)
+
+    def test_reject_duplicate_and_shared_source_uri(self):
+        older = self.track(1, "2025-01-03")
+        with self.assertRaisesRegex(RuntimeError, "duplicated"):
+            pm.split_plan([older, older], [older, older], 2025)
+        same_uri = self.track(1, "2026-01-03")
+        with self.assertRaisesRegex(RuntimeError, "shares a removal identifier"):
+            pm.split_plan([older, same_uri], [older], 2025)
+
+    def test_reject_wrong_year_and_relinked(self):
+        older = self.track(1, "2025-01-03")
+        other_year = self.track(2, "2026-01-01")
+        with self.assertRaisesRegex(RuntimeError, "outside the archive year"):
+            pm.split_plan([older], [other_year], 2025)
+        relinked = self.track(1, "2025-01-03")
+        relinked["item"]["linked_from"] = {"uri": self.track(3, "2025-01-03")["item"]["uri"]}
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            pm.split_plan([relinked], [relinked], 2025)
+
+    def test_dry_run_and_wrong_confirmation(self):
+        selected, retained = self.track(1, "2025-01-03"), self.track(2, "2026-03-01")
+        def read(id_, token):
+            return iter([retained, selected] if id_ == self.source else [selected])
+        def snapshot(id_, token):
+            return {"snapshot_id": "snap", "name": "Premieres 2026/25" if id_ == self.source else "Premieres 2025"}
+        for apply in (False, True):
+            with patch.object(pm, "playlist_items", side_effect=read), \
+                 patch.object(pm, "playlist_snapshot", side_effect=snapshot), \
+                 patch.object(pm, "request_json") as req, patch("builtins.input", return_value="y") as prompt, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                pm.split_year(self.source, self.archive, 2025, "token", apply=apply)
+                req.assert_not_called()
+                if not apply:
+                    prompt.assert_not_called()
+
+    def test_remove_batches_and_rename_only_source(self):
+        archived = [self.track(i, "2025-10-01") for i in range(124)]
+        retained = [self.track(200, "2026-03-01"), self.track(201, "2026-02-01")]
+        source = retained + archived
+        original_archive = archived.copy()
+        source_name = "Premieres 2026/25"
+        snapshot = 0
+
+        def read(id_, token):
+            return iter(source.copy() if id_ == self.source else archived.copy())
+
+        def metadata(id_, token):
+            return {"snapshot_id": str(snapshot) if id_ == self.source else "archive",
+                    "name": source_name if id_ == self.source else "Premieres 2025"}
+
+        def api(url, *, token=None, method=None, payload=None):
+            nonlocal source, snapshot, source_name
+            if method == "DELETE":
+                self.assertEqual(url, f"{pm.API}/playlists/{self.source}/items")
+                self.assertEqual(payload["snapshot_id"], str(snapshot))
+                deleted = {entry["uri"] for entry in payload["items"]}
+                source = [entry for entry in source if entry["item"]["uri"] not in deleted]
+                snapshot += 1
+                return {"snapshot_id": str(snapshot)}
+            self.assertEqual(method, "PUT")
+            self.assertEqual(url, f"{pm.API}/playlists/{self.source}")
+            self.assertEqual(payload, {"name": "Premieres 2026"})
+            source_name = payload["name"]
+            return {}
+
+        with patch.object(pm, "playlist_items", side_effect=read), \
+             patch.object(pm, "playlist_snapshot", side_effect=metadata), \
+             patch.object(pm, "current_user_playlists", side_effect=lambda *_: iter([])), \
+             patch.object(pm, "request_json", side_effect=api) as req, \
+             patch("builtins.input", return_value="REMOVE 124"), contextlib.redirect_stdout(io.StringIO()) as out:
+            pm.split_year(self.source, self.archive, 2025, "token", apply=True, rename_to="Premieres 2026")
+        self.assertEqual(source, retained)
+        self.assertEqual(archived, original_archive)
+        self.assertEqual([len(c.kwargs["payload"]["items"]) for c in req.call_args_list[:2]], [100, 24])
+        self.assertEqual(source_name, "Premieres 2026")
+        self.assertIn("Verified archive: all 124", out.getvalue())
+
+    def test_archive_changed_before_removal(self):
+        selected = self.track(1, "2025-01-03")
+        calls = 0
+        def read(id_, token):
+            nonlocal calls
+            if id_ == self.source:
+                return iter([selected])
+            calls += 1
+            return iter([selected] if calls == 1 else [])
+        def snapshot(id_, token):
+            return {"snapshot_id": "snap", "name": "Premieres 2025" if id_ == self.archive else "Source"}
+        with patch.object(pm, "playlist_items", side_effect=read), \
+             patch.object(pm, "playlist_snapshot", side_effect=snapshot), \
+             patch.object(pm, "request_json") as req, patch("builtins.input", return_value="REMOVE 1"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Archive contents changed"):
+                pm.split_year(self.source, self.archive, 2025, "token", apply=True)
+            req.assert_not_called()
+
+    def test_rename_response_empty_body(self):
+        response = MagicMock()
+        response.__enter__.return_value = io.BytesIO(b"")
+        with patch.object(pm, "urlopen", return_value=response):
+            self.assertEqual(pm.request_json(pm.API, token="test", method="PUT", payload={"name": "Name"}), {})
+
+    def test_cli_scopes(self):
+        with patch.dict(pm.os.environ, {"SPOTIFY_CLIENT_ID": "test"}), \
+             patch.object(pm, "get_access_token", return_value="token") as auth, \
+             patch.object(pm, "split_year") as split:
+            args = [self.source, "--split-year", "2025", "--archive-playlist", self.archive,
+                    "--rename-to", "Premieres 2026"]
+            self.assertEqual(pm.main(args + ["--dry-run"]), 0)
+            auth.assert_called_with("test", pm.READ_SCOPE, reauthorize=False)
+            split.assert_called_with(self.source, self.archive, 2025, "token",
+                                     apply=False, rename_to="Premieres 2026", resume=False)
+            self.assertEqual(pm.main(args), 0)
+            auth.assert_called_with("test", pm.WRITE_SCOPE, reauthorize=False)
+
+
 if __name__ == "__main__":
     unittest.main()
