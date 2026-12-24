@@ -4,7 +4,7 @@ A personal Python command-line tool for playlist management using the Spotify We
 
 ## Milestone 1 — read-only inspection
 
-List playlist items in their existing order, showing the album release date, its precision, title, artists, Spotify link and counts by year. The script does not add, delete, reorder or rename anything. No access or refresh token is saved to disk.
+List playlist items in their existing order, showing the album release date, its precision, title, artists, Spotify link and counts by year. The inspection command does not add, delete, reorder or rename anything. OAuth tokens are cached privately outside the repository.
 
 ### Setup (Ubuntu, Python 3.10+)
 
@@ -28,7 +28,17 @@ No client secret or third-party Python package is required. The script uses the 
 python3 playlist_manager.py 'YOUR_SPOTIFY_PLAYLIST_URL'
 ```
 
-A browser opens for read-only authorization. Approve access and return to the terminal. Use a playlist that you own. A playlist URI or bare ID also works. If the browser does not open, paste the authorization URL printed in your terminal. Port 8888 must be free.
+On the first invocation a browser opens for read-only authorization. Approve access and return to the terminal. Use a playlist that you own. A playlist URI or bare ID also works. If the browser does not open, paste the authorization URL printed in your terminal. Port 8888 must be free.
+
+### Authorization cache
+
+The first command for each permission set requires browser consent. Later executions reuse a valid access token or refresh it automatically (PKCE; no client secret). Read-only and modification authorizations are cached separately, per Client ID. The cache is stored at:
+
+```text
+~/.config/spotify-playlist-manager/tokens.json
+```
+
+The application directory uses mode 0700 and the cache file uses mode 0600. It is not encrypted at rest: do not copy it, commit it, or share its contents. Refresh-token rotation is handled automatically. If Spotify rejects a refresh token as invalid, the program asks for authorization again. To switch Spotify accounts, force authorization for each permission set with `--reauthorize`, or remove the local token cache first. Do not run multiple instances simultaneously.
 
 Run unit tests:
 
@@ -38,14 +48,34 @@ python3 -m unittest discover -s tests -v
 
 Album release dates are not necessarily original track premiere dates (especially for reissues). Missing or unavailable items are reported under Unknown. The original playlist order is preserved.
 
+## Milestone 2 — insert a track chronologically
+
+Copy the song's Spotify link (Share → Copy song link). Preview the change first:
+
+```bash
+python3 playlist_manager.py PLAYLIST_URL --insert TRACK_URL --dry-run
+```
+
+This still requests only read access. When ready, run without the preview flag:
+
+```bash
+python3 playlist_manager.py PLAYLIST_URL --insert TRACK_URL
+```
+
+The previous option `--prepend` remains an alias for chronological insertion. The script displays the release date, playlist, zero-based position and nearby songs; checks duplicate IDs; and prompts before sending one JSON POST. It verifies the track at that exact position. Modification permissions are requested only for the actual insertion.
+
+The desired order is newest release first. Existing tracks are never reordered. For a known complete date, insert after newer tracks and before older tracks, with new additions before same-date items when possible. Partial dates are treated as ranges, not as invented exact dates. Unknown and overlapping dates are reported. If existing tracks are out of order relative to the new track, the script chooses the earliest position with the fewest wrong-side dates and warns before confirmation; no single insertion can repair an unsorted playlist.
+
+Spotify exposes album release dates; reissues can differ from original premieres. Duplicate detection uses Spotify identifiers, not title similarity. Avoid simultaneous playlist edits. If the add request fails ambiguously or verification fails, inspect the playlist before trying again.
+
 ## Roadmap
 
-- Prepend selected tracks (position 0).
 - Preview annual archive candidates and review ambiguous dates.
 - Copy selected tracks to an annual archive and verify them before any separately approved removal from the source.
 
 ## API references
 
+- [Refresh tokens](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens)
 - [PKCE authorization](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow)
 - [Read playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items)
 - [Add playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/add-items-to-playlist)
