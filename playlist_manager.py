@@ -1,7 +1,9 @@
-"""Inspect or prepend to Spotify playlists using OAuth PKCE."""
+"""Inspect or chronologically insert into Spotify playlists using OAuth PKCE."""
 import argparse
 import base64
+from calendar import monthrange
 from collections import Counter
+from datetime import date
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -191,25 +193,99 @@ def matches_track(entry, identifiers):
     return bool(track_identifiers(track) & identifiers)
 
 
-def prepend(playlist, identifier, token, *, dry_run=False):
+def release_interval(entry):
+    """Return the possible album release date range, or None if unknown."""
+    track = entry.get("item", entry.get("track")) or {}
+    if track.get("type") != "track":
+        return None
+    album = track.get("album") or {}
+    value = album.get("release_date") or ""
+    precision = album.get("release_date_precision")
+    try:
+        if precision == "day" and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            day = date.fromisoformat(value)
+            return day, day
+        if precision == "month" and re.fullmatch(r"[0-9]{4}-[0-9]{2}", value):
+            year, month = map(int, value.split("-"))
+            return date(year, month, 1), date(year, month, monthrange(year, month)[1])
+        if precision == "year" and re.fullmatch(r"[0-9]{4}", value):
+            year = int(value)
+            return date(year, 1, 1), date(year, 12, 31)
+    except ValueError:
+        pass
+    return None
+
+
+def chronological_position(items, new_entry):
+    """Return (position, conflicts, uncertain).
+
+    For a newest-first playlist, a wrong-side item is either definitely
+    newer but after the insertion point, or definitely older but before it.
+    Choose the earliest position minimizing such conflicts, preserving
+    existing order. Overlapping date ranges are not artificially ordered.
+    """
+    interval = release_interval(new_entry)
+    if interval is None:
+        raise ValueError("The new track has no usable album release date.")
+    low, high = interval
+    relations = []
+    uncertain = 0
+    for entry in items:
+        current = release_interval(entry)
+        if current is None:
+            relations.append(0)
+            uncertain += 1
+        elif current[0] > high:
+            relations.append(1)  # definitely newer
+        elif current[1] < low:
+            relations.append(-1)  # definitely older
+        else:
+            relations.append(0)
+            if current[0] != current[1] or low != high:
+                uncertain += 1
+    # At position zero all newer items are on the wrong side.
+    conflicts = relations.count(1)
+    best_position, best_conflicts = 0, conflicts
+    for position, relation in enumerate(relations, 1):
+        # Crossing a newer item removes a conflict; crossing an older one adds it.
+        conflicts -= relation
+        if conflicts < best_conflicts:
+            best_position, best_conflicts = position, conflicts
+    return best_position, best_conflicts, uncertain
+
+
+def insert_track(playlist, identifier, token, *, dry_run=False):
     uri = f"spotify:track:{identifier}"
     track = request_json(f"{API}/tracks/{identifier}", token=token)
     target = request_json(f"{API}/playlists/{playlist}", token=token)
     identifiers = track_identifiers(track) | {identifier, uri}
-    _, _, title, artists, url = describe({"item": track})
+    new_entry = {"item": track}
+    released, precision, title, artists, url = describe(new_entry)
     print(f"Track: {artists} — {title}")
     print(f"Track URL: {url}")
+    print(f"Album release date: {released} ({precision})")
     print(f"Playlist: {target.get('name') or playlist}")
     print(f"Playlist URL: https://open.spotify.com/playlist/{playlist}")
-    print("Position: 0 (top)")
-    if any(matches_track(entry, identifiers) for entry in playlist_items(playlist, token)):
+    items = list(playlist_items(playlist, token))
+    if any(matches_track(entry, identifiers) for entry in items):
         print("Track already exists in this playlist. Nothing changed.")
         return
+    position, conflicts, uncertain = chronological_position(items, new_entry)
+    print(f"Position: {position} (playlist item {position + 1})")
+    for label, index in (("Above", position - 1), ("Below", position)):
+        if 0 <= index < len(items):
+            other_date, _, other_title, other_artists, _ = describe(items[index])
+            print(f"{label}: {other_date} | {other_artists} — {other_title}")
+    if uncertain:
+        print(f"Note: {uncertain} existing item(s) have unknown or overlapping release dates.")
+    if conflicts:
+        print(f"Warning: no exact chronological position exists without reordering; "
+              f"the best position still has {conflicts} conflicting release date(s).")
     if dry_run:
         print("Dry run: nothing changed.")
         return
     try:
-        answer = input("Add this track at the top? [y/N] ")
+        answer = input("Insert this track at the displayed position? [y/N] ")
     except EOFError:
         answer = ""
     if answer.strip().lower() not in ("y", "yes"):
@@ -220,37 +296,38 @@ def prepend(playlist, identifier, token, *, dry_run=False):
     endpoint = f"{API}/playlists/{playlist}/items"
     try:
         response = request_json(endpoint, token=token,
-                                payload={"uris": [uri], "position": 0})
+                                payload={"uris": [uri], "position": position})
     except (RuntimeError, OSError, ValueError) as exc:
         raise RuntimeError(f"Add not confirmed: {exc} Inspect the playlist before retrying.") from None
     print(f"Spotify accepted the addition (snapshot: {response.get('snapshot_id', 'unknown')}).")
     try:
-        first = request_json(endpoint + "?limit=1", token=token)["items"]
+        found = request_json(endpoint + f"?limit=1&offset={position}", token=token)["items"]
     except (RuntimeError, OSError, ValueError, KeyError) as exc:
         raise RuntimeError(f"Addition accepted but verification failed: {exc}. Check Spotify.") from None
-    if not first or not matches_track(first[0], identifiers):
-        raise RuntimeError("Addition accepted but first item did not match. Check Spotify; do not retry blindly.")
-    print("Verified: the track is now at the top.")
+    if not found or not matches_track(found[0], identifiers):
+        raise RuntimeError("Addition accepted but inserted item did not match. Check Spotify; do not retry blindly.")
+    print(f"Verified: the track is at position {position} (playlist item {position + 1}).")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("playlist", help="Playlist URL, URI or ID")
-    parser.add_argument("--prepend", metavar="TRACK", help="Track URL, URI or ID to insert at the top")
-    parser.add_argument("--dry-run", action="store_true", help="Preview prepend with read-only permissions")
+    parser.add_argument("--insert", "--prepend", dest="insert", metavar="TRACK",
+                        help="Track URL, URI or ID to insert by release date (newest first)")
+    parser.add_argument("--dry-run", action="store_true", help="Preview insertion with read-only permissions")
     args = parser.parse_args(argv)
-    if args.dry_run and not args.prepend:
-        parser.error("--dry-run requires --prepend")
+    if args.dry_run and not args.insert:
+        parser.error("--dry-run requires --insert")
     try:
         identifier = playlist_id(args.playlist)
-        selected_track = track_id(args.prepend) if args.prepend else None
+        selected_track = track_id(args.insert) if args.insert else None
         client_id = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
         if not client_id:
             raise ValueError("Set SPOTIFY_CLIENT_ID in your terminal first.")
         scope = WRITE_SCOPE if selected_track and not args.dry_run else READ_SCOPE
         token = authorize(client_id, scope)
         if selected_track:
-            prepend(identifier, selected_track, token, dry_run=args.dry_run)
+            insert_track(identifier, selected_track, token, dry_run=args.dry_run)
         else:
             print_report(list(playlist_items(identifier, token)))
     except (ValueError, RuntimeError, OSError, KeyError) as exc:

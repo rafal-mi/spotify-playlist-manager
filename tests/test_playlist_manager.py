@@ -52,11 +52,40 @@ class PlaylistTests(unittest.TestCase):
         self.assertIn("Total items: 2", output.getvalue())
 
 
-class PrependTests(unittest.TestCase):
+class InsertionTests(unittest.TestCase):
     playlist = "A" * 22
     identifier = "B" * 22
     uri = "spotify:track:" + identifier
-    track = {"type": "track", "id": identifier, "uri": uri, "name": "Example"}
+    track = {"type": "track", "id": identifier, "uri": uri, "name": "Example",
+             "album": {"release_date": "2026-06-15", "release_date_precision": "day"}}
+
+    @staticmethod
+    def entry(released, precision="day"):
+        return {"item": {"type": "track", "name": released,
+                         "album": {"release_date": released, "release_date_precision": precision}}}
+
+    def test_chronological_positions(self):
+        items = [self.entry("2026-12-01"), self.entry("2026-06-15"), self.entry("2025-01-01")]
+        for candidate, expected in (("2026-12-02", 0), ("2026-10-01", 1),
+                                    ("2026-06-15", 1), ("2026-01-01", 2),
+                                    ("2024-01-01", 3)):
+            with self.subTest(candidate=candidate):
+                self.assertEqual(pm.chronological_position(items, self.entry(candidate)),
+                                 (expected, 0, 0))
+
+    def test_partial_and_unknown_dates(self):
+        items = [self.entry("2026-07", "month"), self.entry("2026-06", "month"),
+                 {"item": None}, self.entry("2025", "year")]
+        self.assertEqual(pm.chronological_position(items, {"item": self.track}),
+                         (1, 0, 2))
+        with self.assertRaisesRegex(ValueError, "no usable"):
+            pm.chronological_position(items, {"item": None})
+
+    def test_unsorted_playlist_best_fit(self):
+        items = [self.entry("2025-01-01"), self.entry("2026-12-01"),
+                 self.entry("2026-10-01"), self.entry("2025-09-01")]
+        self.assertEqual(pm.chronological_position(items, {"item": self.track}),
+                         (3, 1, 0))
 
     def test_track_id_forms(self):
         for value in (self.identifier, self.uri,
@@ -88,23 +117,23 @@ class PrependTests(unittest.TestCase):
                  patch.object(pm, "request_json", side_effect=[self.track, {"name": "Test"}]) as req, \
                  patch("builtins.input", return_value=answer) as prompt, \
                  contextlib.redirect_stdout(io.StringIO()):
-                pm.prepend(self.playlist, self.identifier, "token", dry_run=dry_run)
+                pm.insert_track(self.playlist, self.identifier, "token", dry_run=dry_run)
                 self.assertEqual(req.call_count, 2)
                 if items or dry_run:
                     prompt.assert_not_called()
 
-    def test_confirmed_prepend_and_verification(self):
+    def test_confirmed_insertion_and_verification(self):
         endpoint = f"{pm.API}/playlists/{self.playlist}/items"
-        with patch.object(pm, "playlist_items", return_value=iter([])), \
+        with patch.object(pm, "playlist_items", return_value=iter([self.entry("2026-07-01"), self.entry("2026-05-01")])), \
              patch.object(pm, "request_json", side_effect=[
                  self.track, {"name": "Test"}, {"snapshot_id": "abc"},
                  {"items": [{"item": self.track}]},
              ]) as req, patch("builtins.input", return_value="y"), \
              contextlib.redirect_stdout(io.StringIO()) as out:
-            pm.prepend(self.playlist, self.identifier, "token")
+            pm.insert_track(self.playlist, self.identifier, "token")
             self.assertEqual(req.call_args_list[-2:], [
-                call(endpoint, token="token", payload={"uris": [self.uri], "position": 0}),
-                call(endpoint + "?limit=1", token="token"),
+                call(endpoint, token="token", payload={"uris": [self.uri], "position": 1}),
+                call(endpoint + "?limit=1&offset=1", token="token"),
             ])
             self.assertIn("Verified", out.getvalue())
 
@@ -114,14 +143,14 @@ class PrependTests(unittest.TestCase):
                  self.track, {}, {"snapshot_id": "abc"}, {"items": [{"item": None}]}
              ]) as req, patch("builtins.input", return_value="y"), \
              contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "first item did not match"):
-                pm.prepend(self.playlist, self.identifier, "token")
+            with self.assertRaisesRegex(RuntimeError, "inserted item did not match"):
+                pm.insert_track(self.playlist, self.identifier, "token")
             self.assertEqual(req.call_count, 4)
 
     def test_scope_selection(self):
         with patch.dict(pm.os.environ, {"SPOTIFY_CLIENT_ID": "test"}), \
              patch.object(pm, "authorize", return_value="token") as auth, \
-             patch.object(pm, "prepend"), patch.object(pm, "playlist_items", return_value=[]), \
+             patch.object(pm, "insert_track"), patch.object(pm, "playlist_items", return_value=[]), \
              contextlib.redirect_stdout(io.StringIO()):
             pm.main([self.playlist])
             auth.assert_called_with("test", pm.READ_SCOPE)

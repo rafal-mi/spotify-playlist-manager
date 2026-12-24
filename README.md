@@ -38,23 +38,25 @@ python3 -m unittest discover -s tests -v
 
 Album release dates are not necessarily original track premiere dates (especially for reissues). Missing or unavailable items are reported under Unknown. The original playlist order is preserved.
 
-## Milestone 2 — prepend a track
+## Milestone 2 — insert a track chronologically
 
 Copy the song's Spotify link (Share → Copy song link). Preview the change first:
 
 ```bash
-python3 playlist_manager.py PLAYLIST_URL --prepend TRACK_URL --dry-run
+python3 playlist_manager.py PLAYLIST_URL --insert TRACK_URL --dry-run
 ```
 
 This still requests only read access. When ready, run without the preview flag:
 
 ```bash
-python3 playlist_manager.py PLAYLIST_URL --prepend TRACK_URL
+python3 playlist_manager.py PLAYLIST_URL --insert TRACK_URL
 ```
 
-Spotify will request playlist modification permissions (public and private) in addition to read access. The script displays the track, playlist and insertion position, checks for an existing matching track ID or URI, and asks for explicit confirmation. It then sends a single JSON POST with `position: 0` and verifies the first item. This is insertion at the top of the playlist's custom order, not sorting by release date.
+The previous option `--prepend` remains an alias for chronological insertion. The script displays the release date, playlist, zero-based position and nearby songs; checks duplicate IDs; and prompts before sending one JSON POST. It verifies the track at that exact position. Modification permissions are requested only for the actual insertion.
 
-Duplicate detection uses Spotify identifiers, not title similarity; separate editions may have different IDs. Avoid simultaneous playlist edits while running the command. If the add request fails ambiguously or verification fails, inspect the playlist before trying again.
+The desired order is newest release first. Existing tracks are never reordered. For a known complete date, insert after newer tracks and before older tracks, with new additions before same-date items when possible. Partial dates are treated as ranges, not as invented exact dates. Unknown and overlapping dates are reported. If existing tracks are out of order relative to the new track, the script chooses the earliest position with the fewest wrong-side dates and warns before confirmation; no single insertion can repair an unsorted playlist.
+
+Spotify exposes album release dates; reissues can differ from original premieres. Duplicate detection uses Spotify identifiers, not title similarity. Avoid simultaneous playlist edits. If the add request fails ambiguously or verification fails, inspect the playlist before trying again.
 
 ## Roadmap
 
