@@ -1,5 +1,6 @@
 import contextlib
 import io
+from itertools import permutations
 import unittest
 from unittest.mock import patch, call, MagicMock
 import json
@@ -252,6 +253,143 @@ class TokenCacheTests(unittest.TestCase):
         self.path.chmod(0o644)
         with self.assertRaisesRegex(RuntimeError, "Unsafe token cache"):
             pm.load_token_cache(self.path)
+
+
+class SortTests(unittest.TestCase):
+    playlist = "A" * 22
+
+    @staticmethod
+    def entry(identifier, released, precision="day", added="2026-12-01T00:00:00Z"):
+        return {"item": {"type": "track", "uri": "spotify:track:" + identifier,
+                         "name": identifier, "album": {"release_date": released,
+                                                       "release_date_precision": precision}},
+                "added_at": added, "added_by": {"id": "test-user"}}
+
+    def sample(self):
+        # The same Spotify URI occurs twice. Keep both occurrences in their
+        # original relative order, including their distinct added_at values.
+        return [self.entry("old", "2025-01-01"),
+                self.entry("duplicate", "2026-07-01", added="2026-12-01T00:00:00Z"),
+                {"item": None}, self.entry("newest", "2026-12-01"),
+                self.entry("duplicate", "2026-07-01", added="2026-12-02T00:00:00Z")]
+
+    def test_release_order_with_duplicates_and_unknown(self):
+        items = self.sample()
+        desired = pm.release_order(items)
+        self.assertEqual(desired, [3, 1, 2, 4, 0])
+        self.assertEqual(pm.release_order([items[i] for i in desired]), list(range(len(items))))
+
+    def test_partial_interval_order(self):
+        items = [self.entry("old", "2026-01-01"),
+                 self.entry("year", "2026", "year"),
+                 self.entry("new", "2026-12-01")]
+        self.assertEqual(pm.release_order(items), [1, 2, 0])
+        self.assertEqual(pm.release_order([]), [])
+
+    def test_reorder_permutations(self):
+        for size in range(6):
+            for desired in permutations(range(size)):
+                current = list(range(size))
+                for start, before, length in pm.reorder_moves(list(desired)):
+                    self.assertGreater(start, before)
+                    block = current[start:start + length]
+                    del current[start:start + length]
+                    current[before:before] = block
+                self.assertEqual(current, list(desired))
+        self.assertEqual(pm.reorder_moves([2, 3, 0, 1]), [(2, 0, 2)])
+
+    def test_put_method(self):
+        response = MagicMock()
+        response.__enter__.return_value = io.BytesIO(b'{"snapshot_id":"abc"}')
+        payload = {"range_start": 3, "insert_before": 0, "range_length": 1, "snapshot_id": "old"}
+        with patch.object(pm, "urlopen", return_value=response) as open_url:
+            pm.request_json(pm.API, token="test", method="PUT", payload=payload)
+            request = open_url.call_args.args[0]
+            self.assertEqual(request.get_method(), "PUT")
+            self.assertEqual(json.loads(request.data), payload)
+
+    def test_check_cancel_and_already_sorted(self):
+        for apply, sorted_already in ((False, False), (True, False), (True, True)):
+            items = self.sample()
+            if sorted_already:
+                items = [items[i] for i in pm.release_order(items)]
+            with self.subTest(apply=apply, sorted_already=sorted_already), \
+                 patch.object(pm, "playlist_items", return_value=iter(items)), \
+                 patch.object(pm, "request_json", return_value={"snapshot_id": "original"}) as req, \
+                 patch("builtins.input", return_value="n") as prompt, \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                pm.sort_playlist(self.playlist, "token", apply=apply)
+                self.assertEqual(req.call_count, 2)
+                self.assertTrue(all(c.kwargs.get("method") is None for c in req.call_args_list))
+                if not apply or sorted_already:
+                    prompt.assert_not_called()
+                self.assertIn("Already sorted" if sorted_already else "Out of order", out.getvalue())
+
+    def test_apply_and_verify_including_duplicates(self):
+        items = self.sample()
+        original = items.copy()
+        expected = [items[i] for i in pm.release_order(items)]
+        version = 0
+
+        def api(url, *, token=None, method=None, payload=None):
+            nonlocal version
+            if method == "PUT":
+                self.assertEqual(set(payload), {"range_start", "insert_before", "range_length", "snapshot_id"})
+                self.assertEqual(payload["snapshot_id"], str(version))
+                start, before, length = (payload[key] for key in ("range_start", "insert_before", "range_length"))
+                block = items[start:start + length]
+                del items[start:start + length]
+                items[before:before] = block
+                version += 1
+            return {"snapshot_id": str(version), "name": "Test"}
+
+        with patch.object(pm, "playlist_items", side_effect=lambda *args: iter(items.copy())), \
+             patch.object(pm, "request_json", side_effect=api), \
+             patch("builtins.input", return_value="y"), contextlib.redirect_stdout(io.StringIO()) as out:
+            pm.sort_playlist(self.playlist, "token", apply=True)
+        self.assertEqual(items, expected)
+        self.assertEqual(len(items), len(original))
+        self.assertIn("Verified: all 5 items retained", out.getvalue())
+
+    def test_concurrent_edit_stops_before_write(self):
+        with patch.object(pm, "playlist_items", return_value=iter(self.sample())), \
+             patch.object(pm, "request_json", side_effect=[
+                 {"snapshot_id": "old"}, {"snapshot_id": "old"}, {"snapshot_id": "changed"},
+             ]) as req, patch("builtins.input", return_value="y"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "changed outside"):
+                pm.sort_playlist(self.playlist, "token", apply=True)
+            self.assertTrue(all(c.kwargs.get("method") is None for c in req.call_args_list))
+
+    def test_failed_verification_after_write(self):
+        items = self.sample()
+        original = [items[0], items[1]]
+        # One reorder request, but the server's returned playlist is unchanged.
+        with patch.object(pm, "playlist_items", side_effect=[iter(original), iter(original)]), \
+             patch.object(pm, "request_json", side_effect=[
+                 {"snapshot_id": "old"}, {"snapshot_id": "old"}, {"snapshot_id": "old"},
+                 {"snapshot_id": "new"}, {"snapshot_id": "new"}, {"snapshot_id": "new"},
+             ]), patch("builtins.input", return_value="y"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Final order does not match"):
+                pm.sort_playlist(self.playlist, "token", apply=True)
+
+    def test_scope_and_mutation_selection(self):
+        with patch.dict(pm.os.environ, {"SPOTIFY_CLIENT_ID": "test"}), \
+             patch.object(pm, "get_access_token", return_value="token") as auth, \
+             patch.object(pm, "sort_playlist") as sort:
+            for args, scope, apply in ((["--check-order"], pm.READ_SCOPE, False),
+                                       (["--sort", "--dry-run"], pm.READ_SCOPE, False),
+                                       (["--sort"], pm.WRITE_SCOPE, True)):
+                self.assertEqual(pm.main([self.playlist, *args]), 0)
+                auth.assert_called_with("test", scope, reauthorize=False)
+                sort.assert_called_with(self.playlist, "token", apply=apply)
+
+    def test_incomplete_pagination_detected(self):
+        with patch.object(pm, "request_json", return_value={"items": [self.sample()[0]],
+                                                            "next": None, "total": 2}):
+            with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                list(pm.playlist_items(self.playlist, "token"))
 
 
 if __name__ == "__main__":

@@ -68,6 +68,28 @@ The desired order is newest release first. Existing tracks are never reordered. 
 
 Spotify exposes album release dates; reissues can differ from original premieres. Duplicate detection uses Spotify identifiers, not title similarity. Avoid simultaneous playlist edits. If the add request fails ambiguously or verification fails, inspect the playlist before trying again.
 
+## Milestone 3 — check and repair release order
+
+Inspect the playlist without modification permissions:
+
+```bash
+python3 playlist_manager.py PLAYLIST_URL --check-order
+```
+
+This reports whether the existing order satisfies newest-known-release first. It previews position changes and the number of reorder requests needed if the playlist is not sorted. An equivalent read-only preview is `--sort --dry-run`.
+
+To apply the proposed sort:
+
+```bash
+python3 playlist_manager.py PLAYLIST_URL --sort
+```
+
+Review the report and confirm. If no changes are needed, the command does not write anything.
+
+The sort uses album release dates, not date added. Tracks with equal dates keep their relative order; partial dates are compared as intervals, and entries with unknown dates stay at their original indices. Reissues may have dates different from the original song premiere.
+
+The program plans movements of existing item occurrences (including duplicate songs) and uses Spotify's reorder-only PUT requests, carrying the snapshot ID after each request. It never uses the replace, add or delete operations to sort. It compares the final sequence of visible item identifiers and addition metadata with the intended order. Entries without identifiable metadata cannot be individually distinguished, but still count toward the total. Do not edit the playlist concurrently: snapshots are checked before each move but cannot provide an exclusive lock. A network error or rate limit can leave a partly sorted playlist; run `--check-order` again before continuing.
+
 ## Roadmap
 
 - Preview annual archive candidates and review ambiguous dates.
@@ -79,3 +101,4 @@ Spotify exposes album release dates; reissues can differ from original premieres
 - [PKCE authorization](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow)
 - [Read playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items)
 - [Add playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/add-items-to-playlist)
+- [Reorder playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/reorder-or-replace-playlists-items)
