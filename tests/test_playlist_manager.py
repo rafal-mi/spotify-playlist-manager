@@ -364,47 +364,70 @@ class SortTests(unittest.TestCase):
     def test_failed_verification_after_write(self):
         items = self.sample()
         original = [items[0], items[1]]
-        # One reorder request, but the server's returned playlist is unchanged.
-        with patch.object(pm, "playlist_items", side_effect=[iter(original), iter(original)]), \
-             patch.object(pm, "request_json", side_effect=[
-                 {"snapshot_id": "old"}, {"snapshot_id": "old"}, {"snapshot_id": "old"},
-                 {"snapshot_id": "new"}, {"snapshot_id": "new"}, {"snapshot_id": "new"}, {"snapshot_id": "new"},
-             ]), patch("builtins.input", return_value="y"), \
+        # One reorder request, but the server's returned playlist stays unchanged.
+        def api(url, *, token=None, method=None, payload=None):
+            return {"snapshot_id": "new" if method == "PUT" else "old"}
+        with patch.object(pm, "playlist_items", side_effect=lambda *args: iter(original)), \
+             patch.object(pm, "request_json", side_effect=api), \
+             patch.object(pm.time, "sleep"), patch("builtins.input", return_value="y"), \
              contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "Final order does not match"):
+            with self.assertRaisesRegex(RuntimeError, "expected post-reorder item order"):
                 pm.sort_playlist(self.playlist, "token", apply=True)
 
-    def test_reorder_snapshot_delayed_visibility(self):
-        with patch.object(pm, "playlist_snapshot", side_effect=[
-            {"snapshot_id": "old"}, {"snapshot_id": "new"},
-        ]), patch.object(pm.time, "sleep") as sleep, patch.object(pm, "playlist_items") as items:
-            self.assertEqual(pm.reconcile_reorder_snapshot(self.playlist, "token", "old", "new", []), "new")
-            sleep.assert_called_once_with(0.5)
-            items.assert_not_called()
+    def test_reorder_items_delayed_visibility(self):
+        items = self.sample()
+        expected = [pm.item_identity(entry) for entry in items]
+        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "new"}), \
+             patch.object(pm.time, "sleep") as sleep, \
+             patch.object(pm, "playlist_items", side_effect=[iter(items[::-1]), iter(items)]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pm.verify_reorder(self.playlist, "token", "new", expected), items)
+            sleep.assert_called_once_with(1)
 
-    def test_reorder_snapshot_different_but_verified(self):
+    def test_reorder_stale_snapshot_but_correct_items(self):
+        items = self.sample()
+        expected = [pm.item_identity(entry) for entry in items]
+        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "old"}), \
+             patch.object(pm, "playlist_items", return_value=iter(items)), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pm.verify_reorder(self.playlist, "token", "returned", expected), items)
+            self.assertIn("using PUT snapshot", out.getvalue())
+
+    def test_reorder_snapshot_changes_during_read(self):
         items = self.sample()
         expected = [pm.item_identity(entry) for entry in items]
         with patch.object(pm, "playlist_snapshot", side_effect=[
-            {"snapshot_id": "visible"}, {"snapshot_id": "visible"},
-        ]), patch.object(pm, "playlist_items", return_value=iter(items)), \
-             contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(pm.reconcile_reorder_snapshot(
-                self.playlist, "token", "old", "returned", expected), "visible")
+            {"snapshot_id": "old"}, {"snapshot_id": "new"},
+            {"snapshot_id": "new"}, {"snapshot_id": "new"},
+        ]), patch.object(pm, "playlist_items", side_effect=[iter(items), iter(items)]), \
+             patch.object(pm.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pm.verify_reorder(self.playlist, "token", "new", expected), items)
+            sleep.assert_called_once_with(1)
 
-    def test_reorder_snapshot_conflict_not_adopted(self):
-        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "external"}), \
-             patch.object(pm, "playlist_items", side_effect=lambda *args: iter(self.sample())), \
-             patch.object(pm.time, "sleep"):
-            with self.assertRaisesRegex(RuntimeError, "consistent post-reorder snapshot"):
-                pm.reconcile_reorder_snapshot(self.playlist, "token", "old", "returned", [])
+    def test_multi_move_with_stale_metadata(self):
+        items = self.sample()
+        expected = [items[i] for i in pm.release_order(items)]
+        version = 0
 
-    def test_still_old_snapshot_cannot_be_used(self):
-        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "old"}), \
-             patch.object(pm.time, "sleep"), patch.object(pm, "playlist_items") as items:
-            with self.assertRaisesRegex(RuntimeError, "consistent post-reorder snapshot"):
-                pm.reconcile_reorder_snapshot(self.playlist, "token", "old", "new", [])
-            items.assert_not_called()
+        def api(url, *, token=None, method=None, payload=None):
+            nonlocal version
+            if method == "PUT":
+                self.assertEqual(payload["snapshot_id"], str(version))
+                start, before, length = (payload[key] for key in ("range_start", "insert_before", "range_length"))
+                block = items[start:start + length]
+                del items[start:start + length]
+                items[before:before] = block
+                version += 1
+                return {"snapshot_id": str(version)}
+            return {"snapshot_id": "0"}  # GET metadata deliberately never catches up
+
+        with patch.object(pm, "playlist_items", side_effect=lambda *args: iter(items.copy())), \
+             patch.object(pm, "request_json", side_effect=api), \
+             patch("builtins.input", return_value="y"), contextlib.redirect_stdout(io.StringIO()) as out:
+            pm.sort_playlist(self.playlist, "token", apply=True)
+        self.assertEqual(items, expected)
+        self.assertGreater(version, 1)
+        self.assertIn("Verified: all 5 items retained", out.getvalue())
 
     def test_scope_and_mutation_selection(self):
         with patch.dict(pm.os.environ, {"SPOTIFY_CLIENT_ID": "test"}), \

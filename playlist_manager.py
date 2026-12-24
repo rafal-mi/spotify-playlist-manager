@@ -66,6 +66,8 @@ def request_json(url, *, token=None, form=None, payload=None, method=None):
     if form is not None and payload is not None:
         raise ValueError("Choose either form or JSON data.")
     headers = {"Accept": "application/json"}
+    if url.startswith(API + "/") and method in (None, "GET") and form is None and payload is None:
+        headers["Cache-Control"] = "no-cache"
     data = None
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -266,7 +268,7 @@ def get_access_token(client_id, scope, *, reauthorize=False):
 
 
 def playlist_items(identifier, token):
-    url = f"{API}/playlists/{identifier}/items?limit=50&additional_types=track,episode"
+    url = f"{API}/playlists/{identifier}/items?limit=100&additional_types=track,episode"
     seen = set()
     count = 0
     total = None
@@ -510,30 +512,36 @@ def playlist_snapshot(playlist, token):
     return result
 
 
-def reconcile_reorder_snapshot(playlist, token, previous, returned, expected):
-    """Wait for Spotify's read view to catch up with an acknowledged reorder.
+def verify_reorder(playlist, token, returned, expected):
+    """Verify every acknowledged move against the complete item sequence.
 
-    If GET reports a different *new* snapshot, use it only after reading the
-    complete expected item sequence and observing the same snapshot both
-    before and after the read. An old or inconsistent view is not safe to
-    use for another position-based request.
+    Playlist metadata may expose an older snapshot for a while after PUT.
+    Never use a stale GET snapshot in place of the most recent acknowledged
+    PUT snapshot. Require the exact expected item order and a stable read
+    snapshot (even if it still differs from the acknowledged write ID).
     """
-    delays = (0, 0.5, 1, 2, 4)
+    delays = (0, 1, 2, 4, 8, 15, 20)
+    last_difference = "snapshot changed during the read"
     for delay in delays:
         if delay:
+            print(f"Waiting {delay}s for Spotify's playlist read to catch up...", flush=True)
             time.sleep(delay)
-        observed = playlist_snapshot(playlist, token)["snapshot_id"]
-        if observed == returned and returned != previous:
-            return observed
-        if observed == previous:
-            continue
+        before = playlist_snapshot(playlist, token)["snapshot_id"]
         actual = list(playlist_items(playlist, token))
-        if playlist_snapshot(playlist, token)["snapshot_id"] != observed:
-            continue
-        if [item_identity(entry) for entry in actual] == expected:
-            print("Reconciled Spotify's snapshot with the verified item order.")
-            return observed
-    raise RuntimeError("Spotify did not expose a consistent post-reorder snapshot; "
+        after = playlist_snapshot(playlist, token)["snapshot_id"]
+        identities = [item_identity(entry) for entry in actual]
+        if before == after and identities == expected:
+            if after != returned:
+                print("Verified item order despite differing metadata snapshot; using PUT snapshot.")
+            return actual
+        if before != after:
+            last_difference = "snapshot changed during the read"
+        elif len(identities) != len(expected):
+            last_difference = f"expected {len(expected)} items, read {len(identities)}"
+        else:
+            index = next(i for i, (a, b) in enumerate(zip(identities, expected)) if a != b)
+            last_difference = f"item order or addition metadata differs at position {index + 1}"
+    raise RuntimeError(f"Spotify did not expose the expected post-reorder item order ({last_difference}); "
                        "the last acknowledged move may already be applied.")
 
 
@@ -590,11 +598,12 @@ def sort_playlist(playlist, token, *, apply=False):
     completed = 0
     current = [item_identity(entry) for entry in items]
     try:
+        # Before the first write, check the version the user just reviewed.
+        # Subsequent writes use the latest acknowledged snapshot and a full,
+        # immediately preceding readback of the expected positions.
+        if playlist_snapshot(playlist, token)["snapshot_id"] != snapshot:
+            raise RuntimeError("Playlist changed outside this operation.")
         for start, before, length in moves:
-            # Snapshot IDs identify versions; explicitly check for an external
-            # change before each mutation. Spotify is not an exclusive lock.
-            if playlist_snapshot(playlist, token)["snapshot_id"] != snapshot:
-                raise RuntimeError("Playlist changed outside this operation.")
             response = request_json(endpoint, token=token, method="PUT", payload={
                 "range_start": start,
                 "insert_before": before,
@@ -608,13 +617,9 @@ def sort_playlist(playlist, token, *, apply=False):
             block = current[start:start + length]
             del current[start:start + length]
             current[before:before] = block
-            snapshot = reconcile_reorder_snapshot(playlist, token, snapshot, returned, current)
-            print(f"Reordered block {completed}/{len(moves)}.")
-        if playlist_snapshot(playlist, token)["snapshot_id"] != snapshot:
-            raise RuntimeError("Playlist changed before verification.")
-        actual = list(playlist_items(playlist, token))
-        if playlist_snapshot(playlist, token)["snapshot_id"] != snapshot:
-            raise RuntimeError("Playlist changed during verification.")
+            actual = verify_reorder(playlist, token, returned, current)
+            snapshot = returned
+            print(f"Reordered and verified block {completed}/{len(moves)}.", flush=True)
         expected = [item_identity(items[index]) for index in desired]
         observed = [item_identity(entry) for entry in actual]
         if Counter(expected) != Counter(observed):
