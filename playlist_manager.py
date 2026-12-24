@@ -8,10 +8,13 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 import time
+import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -52,6 +55,13 @@ def track_id(value):
     return spotify_id(value, "track")
 
 
+class SpotifyHTTPError(RuntimeError):
+    def __init__(self, status, message, *, invalid_grant=False):
+        super().__init__(message)
+        self.status = status
+        self.invalid_grant = invalid_grant
+
+
 def request_json(url, *, token=None, form=None, payload=None):
     if form is not None and payload is not None:
         raise ValueError("Choose either form or JSON data.")
@@ -75,7 +85,14 @@ def request_json(url, *, token=None, form=None, payload=None):
             hint = " Check app access, playlist ownership and permissions."
         elif exc.code == 429:
             hint = " Rate limit reached; try again later."
-        raise RuntimeError(f"Spotify returned HTTP {exc.code}.{hint}") from None
+        invalid_grant = False
+        if url == f"{ACCOUNTS}/api/token" and exc.code == 400:
+            try:
+                invalid_grant = json.loads(exc.read(16384)).get("error") == "invalid_grant"
+            except (ValueError, AttributeError, OSError):
+                pass
+        raise SpotifyHTTPError(exc.code, f"Spotify returned HTTP {exc.code}.{hint}",
+                               invalid_grant=invalid_grant) from None
     except URLError as exc:
         raise RuntimeError(f"Network request failed: {exc.reason}") from None
 
@@ -136,7 +153,116 @@ def authorize(client_id, scope=READ_SCOPE):
         "code": result["code"],
         "code_verifier": verifier,
     })
-    return response["access_token"]
+    return response
+
+
+def token_cache_path():
+    return Path.home() / ".config" / "spotify-playlist-manager" / "tokens.json"
+
+
+def check_private(path, *, directory=False):
+    info = path.lstat()
+    correct_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if not correct_type or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError(f"Unsafe token cache permissions or file type: {path}")
+
+
+def load_token_cache(path):
+    if not path.parent.exists():
+        return {}
+    check_private(path.parent, directory=True)
+    try:
+        # On Ubuntu, O_NOFOLLOW prevents a symlink from being opened.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "r", encoding="utf-8") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError(f"Unsafe token cache permissions or file type: {path}")
+        try:
+            entries = json.load(file)
+        except ValueError:
+            raise RuntimeError(f"Invalid token cache: {path}. Remove it to authorize again.") from None
+        if not isinstance(entries, dict):
+            raise RuntimeError(f"Invalid token cache: {path}. Remove it to authorize again.")
+        return entries
+
+
+def save_token_cache(path, entries):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check_private(path.parent, directory=True)
+    if path.exists() or path.is_symlink():
+        check_private(path)
+    # Write a complete new file with mode 0600, then atomically replace it.
+    fd, temporary = tempfile.mkstemp(prefix=".tokens-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            os.fchmod(file.fileno(), 0o600)
+            json.dump(entries, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def token_entry(response, requested_scope, previous=None):
+    """Keep the former refresh token if Spotify does not return a replacement."""
+    previous = previous or {}
+    scope = response.get("scope", previous.get("scope", requested_scope))
+    required = set(requested_scope.split())
+    if not required.issubset(set(scope.split())):
+        raise RuntimeError("Spotify did not grant the requested permissions.")
+    token = response.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise RuntimeError("Spotify did not return an access token.")
+    expires_in = response.get("expires_in")
+    if not isinstance(expires_in, (int, float)) or expires_in <= 0:
+        raise RuntimeError("Spotify did not return a valid token lifetime.")
+    return {
+        "access_token": token,
+        "refresh_token": response.get("refresh_token") or previous.get("refresh_token"),
+        "expires_at": time.time() + expires_in,
+        "scope": scope,
+    }
+
+
+def get_access_token(client_id, scope, *, reauthorize=False):
+    path = token_cache_path()
+    cache = load_token_cache(path)
+    # Keep read-only and write-capable authorizations separate, including
+    # their refresh tokens. Also isolate different registered client IDs.
+    key = f"{client_id}:{' '.join(sorted(scope.split()))}"
+    previous = cache.get(key, {})
+    if not isinstance(previous, dict):
+        previous = {}
+    if not reauthorize and set(scope.split()).issubset(set(previous.get("scope", "").split())):
+        if previous.get("access_token") and previous.get("expires_at", 0) > time.time() + 60:
+            return previous["access_token"]
+        if previous.get("refresh_token"):
+            try:
+                response = request_json(f"{ACCOUNTS}/api/token", form={
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "refresh_token": previous["refresh_token"],
+                })
+            except SpotifyHTTPError as exc:
+                if not exc.invalid_grant:
+                    raise
+                print("Refresh token is no longer valid. Authorize again.", file=sys.stderr)
+            else:
+                entry = token_entry(response, scope, previous)
+                cache[key] = entry
+                save_token_cache(path, cache)
+                return entry["access_token"]
+
+    response = authorize(client_id, scope)
+    entry = token_entry(response, scope)
+    cache[key] = entry
+    save_token_cache(path, cache)
+    return entry["access_token"]
 
 
 def playlist_items(identifier, token):
@@ -315,6 +441,8 @@ def main(argv=None):
     parser.add_argument("--insert", "--prepend", dest="insert", metavar="TRACK",
                         help="Track URL, URI or ID to insert by release date (newest first)")
     parser.add_argument("--dry-run", action="store_true", help="Preview insertion with read-only permissions")
+    parser.add_argument("--reauthorize", action="store_true",
+                        help="Ignore the cached authorization and sign in again")
     args = parser.parse_args(argv)
     if args.dry_run and not args.insert:
         parser.error("--dry-run requires --insert")
@@ -325,7 +453,7 @@ def main(argv=None):
         if not client_id:
             raise ValueError("Set SPOTIFY_CLIENT_ID in your terminal first.")
         scope = WRITE_SCOPE if selected_track and not args.dry_run else READ_SCOPE
-        token = authorize(client_id, scope)
+        token = get_access_token(client_id, scope, reauthorize=args.reauthorize)
         if selected_track:
             insert_track(identifier, selected_track, token, dry_run=args.dry_run)
         else:

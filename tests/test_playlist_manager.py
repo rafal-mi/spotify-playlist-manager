@@ -3,6 +3,10 @@ import io
 import unittest
 from unittest.mock import patch, call, MagicMock
 import json
+from pathlib import Path
+import stat
+import tempfile
+import time
 
 import playlist_manager as pm
 
@@ -149,15 +153,105 @@ class InsertionTests(unittest.TestCase):
 
     def test_scope_selection(self):
         with patch.dict(pm.os.environ, {"SPOTIFY_CLIENT_ID": "test"}), \
-             patch.object(pm, "authorize", return_value="token") as auth, \
+             patch.object(pm, "get_access_token", return_value="token") as auth, \
              patch.object(pm, "insert_track"), patch.object(pm, "playlist_items", return_value=[]), \
              contextlib.redirect_stdout(io.StringIO()):
             pm.main([self.playlist])
-            auth.assert_called_with("test", pm.READ_SCOPE)
+            auth.assert_called_with("test", pm.READ_SCOPE, reauthorize=False)
             pm.main([self.playlist, "--prepend", self.identifier, "--dry-run"])
-            auth.assert_called_with("test", pm.READ_SCOPE)
+            auth.assert_called_with("test", pm.READ_SCOPE, reauthorize=False)
             pm.main([self.playlist, "--prepend", self.identifier])
-            auth.assert_called_with("test", pm.WRITE_SCOPE)
+            auth.assert_called_with("test", pm.WRITE_SCOPE, reauthorize=False)
+
+
+class TokenCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "config" / "tokens.json"
+        location = patch.object(pm, "token_cache_path", return_value=self.path)
+        location.start()
+        self.addCleanup(location.stop)
+
+    def response(self, token="access", refresh="refresh", scope=pm.READ_SCOPE):
+        return {"access_token": token, "refresh_token": refresh,
+                "expires_in": 3600, "scope": scope}
+
+    def test_first_authorization_and_reuse(self):
+        with patch.object(pm, "authorize", return_value=self.response()) as auth:
+            self.assertEqual(pm.get_access_token("client", pm.READ_SCOPE), "access")
+            self.assertEqual(pm.get_access_token("client", pm.READ_SCOPE), "access")
+            auth.assert_called_once_with("client", pm.READ_SCOPE)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
+
+    def expire(self):
+        cache = pm.load_token_cache(self.path)
+        for entry in cache.values():
+            entry["expires_at"] = time.time() - 1
+        pm.save_token_cache(self.path, cache)
+
+    def test_refresh_and_rotated_token(self):
+        with patch.object(pm, "authorize", return_value=self.response()):
+            pm.get_access_token("client", pm.READ_SCOPE)
+        self.expire()
+        with patch.object(pm, "authorize") as auth, \
+             patch.object(pm, "request_json", return_value=self.response("new", "rotated")) as req:
+            self.assertEqual(pm.get_access_token("client", pm.READ_SCOPE), "new")
+            auth.assert_not_called()
+            req.assert_called_once_with(pm.ACCOUNTS + "/api/token", form={
+                "grant_type": "refresh_token", "client_id": "client", "refresh_token": "refresh"})
+        self.assertEqual(next(iter(pm.load_token_cache(self.path).values()))["refresh_token"], "rotated")
+        self.expire()
+        response = self.response("newer")
+        del response["refresh_token"]
+        with patch.object(pm, "request_json", return_value=response) as req:
+            self.assertEqual(pm.get_access_token("client", pm.READ_SCOPE), "newer")
+            self.assertEqual(req.call_args.kwargs["form"]["refresh_token"], "rotated")
+        self.assertEqual(next(iter(pm.load_token_cache(self.path).values()))["refresh_token"], "rotated")
+
+    def test_scope_and_client_separation(self):
+        with patch.object(pm, "authorize", side_effect=[
+            self.response("read"), self.response("write", scope=pm.WRITE_SCOPE), self.response("other"),
+        ]) as auth:
+            self.assertEqual(pm.get_access_token("client", pm.READ_SCOPE), "read")
+            self.assertEqual(pm.get_access_token("client", pm.WRITE_SCOPE), "write")
+            self.assertEqual(pm.get_access_token("client", pm.READ_SCOPE), "read")
+            self.assertEqual(pm.get_access_token("other", pm.READ_SCOPE), "other")
+            self.assertEqual(auth.call_count, 3)
+
+    def test_revoked_refresh_authorizes_again(self):
+        with patch.object(pm, "authorize", return_value=self.response()):
+            pm.get_access_token("client", pm.READ_SCOPE)
+        self.expire()
+        with patch.object(pm, "request_json", side_effect=pm.SpotifyHTTPError(
+            400, "Invalid grant", invalid_grant=True)), \
+             patch.object(pm, "authorize", return_value=self.response("renewed")) as auth, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pm.get_access_token("client", pm.READ_SCOPE), "renewed")
+            auth.assert_called_once()
+
+    def test_network_failure_does_not_open_browser(self):
+        with patch.object(pm, "authorize", return_value=self.response()):
+            pm.get_access_token("client", pm.READ_SCOPE)
+        self.expire()
+        with patch.object(pm, "request_json", side_effect=RuntimeError("network")), \
+             patch.object(pm, "authorize") as auth:
+            with self.assertRaisesRegex(RuntimeError, "network"):
+                pm.get_access_token("client", pm.READ_SCOPE)
+            auth.assert_not_called()
+
+    def test_force_reauthorization(self):
+        with patch.object(pm, "authorize", side_effect=[self.response(), self.response("new")]) as auth:
+            pm.get_access_token("client", pm.READ_SCOPE)
+            self.assertEqual(pm.get_access_token("client", pm.READ_SCOPE, reauthorize=True), "new")
+            self.assertEqual(auth.call_count, 2)
+
+    def test_insecure_cache_rejected(self):
+        pm.save_token_cache(self.path, {})
+        self.path.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "Unsafe token cache"):
+            pm.load_token_cache(self.path)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ A personal Python command-line tool for playlist management using the Spotify We
 
 ## Milestone 1 — read-only inspection
 
-List playlist items in their existing order, showing the album release date, its precision, title, artists, Spotify link and counts by year. The inspection command does not add, delete, reorder or rename anything. No access or refresh token is saved to disk.
+List playlist items in their existing order, showing the album release date, its precision, title, artists, Spotify link and counts by year. The inspection command does not add, delete, reorder or rename anything. OAuth tokens are cached privately outside the repository.
 
 ### Setup (Ubuntu, Python 3.10+)
 
@@ -28,7 +28,17 @@ No client secret or third-party Python package is required. The script uses the 
 python3 playlist_manager.py 'YOUR_SPOTIFY_PLAYLIST_URL'
 ```
 
-A browser opens for read-only authorization. Approve access and return to the terminal. Use a playlist that you own. A playlist URI or bare ID also works. If the browser does not open, paste the authorization URL printed in your terminal. Port 8888 must be free.
+On the first invocation a browser opens for read-only authorization. Approve access and return to the terminal. Use a playlist that you own. A playlist URI or bare ID also works. If the browser does not open, paste the authorization URL printed in your terminal. Port 8888 must be free.
+
+### Authorization cache
+
+The first command for each permission set requires browser consent. Later executions reuse a valid access token or refresh it automatically (PKCE; no client secret). Read-only and modification authorizations are cached separately, per Client ID. The cache is stored at:
+
+```text
+~/.config/spotify-playlist-manager/tokens.json
+```
+
+The application directory uses mode 0700 and the cache file uses mode 0600. It is not encrypted at rest: do not copy it, commit it, or share its contents. Refresh-token rotation is handled automatically. If Spotify rejects a refresh token as invalid, the program asks for authorization again. To switch Spotify accounts, force authorization for each permission set with `--reauthorize`, or remove the local token cache first. Do not run multiple instances simultaneously.
 
 Run unit tests:
 
@@ -65,6 +75,7 @@ Spotify exposes album release dates; reissues can differ from original premieres
 
 ## API references
 
+- [Refresh tokens](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens)
 - [PKCE authorization](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow)
 - [Read playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items)
 - [Add playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/add-items-to-playlist)
