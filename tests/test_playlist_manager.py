@@ -447,5 +447,134 @@ class SortTests(unittest.TestCase):
                 list(pm.playlist_items(self.playlist, "token"))
 
 
+class ArchiveTests(unittest.TestCase):
+    source = "A" * 22
+    destination = "Z" * 22
+
+    @staticmethod
+    def track(number, released, precision="day"):
+        return SortTests.entry(f"{number:022d}", released, precision)
+
+    def test_select_release_year_keep_duplicates(self):
+        older = self.track(1, "2025-01-03")
+        newer = self.track(2, "2025-10", "month")
+        other = self.track(3, "2026-03-01")
+        unknown = {"item": None}
+        local = self.track(4, "2025-06-01")
+        local["item"]["is_local"] = True
+        selected, blocked, missing = pm.archive_candidates(
+            [older, newer, other, older, unknown, local], 2025)
+        self.assertEqual(selected, [newer, older, older])
+        self.assertEqual(blocked, [local])
+        self.assertEqual(missing, [unknown])
+
+    def test_verification_matches_occurrences_not_set(self):
+        first, second = self.track(1, "2025-10-01"), self.track(2, "2025-09-01")
+        self.assertTrue(pm.same_archive_order([first, second, first], [first, second, first]))
+        self.assertFalse(pm.same_archive_order([first, second], [first, second, first]))
+        self.assertFalse(pm.same_archive_order([first, first, second], [first, second, first]))
+        remapped = self.track(3, "2025-10-01")
+        remapped["item"]["linked_from"] = {"uri": first["item"]["uri"]}
+        self.assertTrue(pm.same_archive_order([remapped], [first]))
+
+    def test_dry_run_and_cancel_and_existing_title(self):
+        items = [self.track(1, "2025-10-01")]
+        for apply, existing, answer in ((False, [], "y"), (True, [], "n"),
+                                        (True, [{"name": "  premieres 2025 ", "id": "z"}], "y")):
+            with self.subTest(apply=apply, existing=existing), \
+                 patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "source"}), \
+                 patch.object(pm, "playlist_items", side_effect=lambda *args: iter(items)), \
+                 patch.object(pm, "current_user_playlists", return_value=iter(existing)), \
+                 patch.object(pm, "request_json") as req, patch("builtins.input", return_value=answer) as prompt, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                pm.archive_year(self.source, 2025, "token", apply=apply)
+                req.assert_not_called()
+                if not apply or existing:
+                    prompt.assert_not_called()
+
+    def test_blocked_track_prevents_archive(self):
+        item = self.track(2, "2025-10-01")
+        item["item"]["is_local"] = True
+        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "source"}), \
+             patch.object(pm, "playlist_items", return_value=iter([item])), \
+             patch.object(pm, "request_json") as req, patch("builtins.input") as prompt, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            pm.archive_year(self.source, 2025, "token", apply=True)
+            req.assert_not_called()
+            prompt.assert_not_called()
+            self.assertIn("Cannot copy 1", out.getvalue())
+
+    def test_create_and_copy_in_batches_without_source_writes(self):
+        original = [self.track(i, "2025-10-01") for i in range(101)]
+        original += [original[0], self.track(500, "2026-06-01")]
+        archive = []
+        by_uri = {entry["item"]["uri"]: entry for entry in original}
+        def fetch_items(identifier, token):
+            return iter(original.copy() if identifier == self.source else archive.copy())
+
+        def api(url, *, token=None, payload=None):
+            if url == pm.API + "/me/playlists":
+                self.assertEqual(payload["name"], "Premieres 2025")
+                self.assertFalse(payload["public"])
+                return {"id": self.destination}
+            self.assertEqual(url, f"{pm.API}/playlists/{self.destination}/items")
+            archive.extend(by_uri[uri] for uri in payload["uris"])
+            return {"snapshot_id": "archive"}
+
+        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "source"}), \
+             patch.object(pm, "playlist_items", side_effect=fetch_items), \
+             patch.object(pm, "current_user_playlists", side_effect=lambda *args: iter([])), \
+             patch.object(pm, "request_json", side_effect=api) as req, \
+             patch("builtins.input", return_value="y"), contextlib.redirect_stdout(io.StringIO()) as out:
+            pm.archive_year(self.source, 2025, "token", apply=True)
+        self.assertEqual(archive, original[:-1])
+        self.assertEqual([len(c.kwargs["payload"]["uris"]) for c in req.call_args_list[1:]], [100, 2])
+        self.assertIn("Verified archive: 102", out.getvalue())
+        self.assertIn("Verified source: all 103", out.getvalue())
+
+    def test_creation_same_as_source_refused(self):
+        item = self.track(2, "2025-10-01")
+        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "source"}), \
+             patch.object(pm, "playlist_items", side_effect=lambda *args: iter([item])), \
+             patch.object(pm, "current_user_playlists", side_effect=lambda *args: iter([])), \
+             patch.object(pm, "request_json", return_value={"id": self.source}) as req, \
+             patch("builtins.input", return_value="y"), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "refusing to write"):
+                pm.archive_year(self.source, 2025, "token", apply=True)
+            self.assertEqual(req.call_count, 1)
+
+    def test_failed_add_is_not_retried(self):
+        item = self.track(2, "2025-10-01")
+        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "source"}), \
+             patch.object(pm, "playlist_items", side_effect=lambda identifier, *_: iter(
+                 [item] if identifier == self.source else [])), \
+             patch.object(pm, "current_user_playlists", side_effect=lambda *args: iter([])), \
+             patch.object(pm, "request_json", side_effect=[
+                 {"id": self.destination}, RuntimeError("timeout"),
+             ]) as req, patch("builtins.input", return_value="y"), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "No source write was attempted"):
+                pm.archive_year(self.source, 2025, "token", apply=True)
+            self.assertEqual(req.call_count, 2)
+
+    def test_delayed_archive_read(self):
+        item = self.track(2, "2025-10-01")
+        with patch.object(pm, "playlist_items", side_effect=[
+            pm.SpotifyHTTPError(404, "not visible"), iter([]), iter([item])
+        ]), patch.object(pm.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            pm.verify_archive_items(self.destination, "token", [item])
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_scope_and_dry_run(self):
+        with patch.dict(pm.os.environ, {"SPOTIFY_CLIENT_ID": "test"}), \
+             patch.object(pm, "get_access_token", return_value="token") as auth, \
+             patch.object(pm, "archive_year") as archive:
+            pm.main([self.source, "--archive-year", "2025", "--dry-run"])
+            auth.assert_called_with("test", pm.READ_SCOPE, reauthorize=False)
+            archive.assert_called_with(self.source, 2025, "token", apply=False)
+            pm.main([self.source, "--archive-year", "2025"])
+            auth.assert_called_with("test", pm.WRITE_SCOPE, reauthorize=False)
+            archive.assert_called_with(self.source, 2025, "token", apply=True)
+
+
 if __name__ == "__main__":
     unittest.main()

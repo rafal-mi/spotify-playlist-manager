@@ -90,15 +90,37 @@ The sort uses album release dates, not date added. Tracks with equal dates keep 
 
 The program plans movements of existing item occurrences (including duplicate songs) and uses Spotify's reorder-only PUT requests, carrying the snapshot ID after each request. It never uses the replace, add or delete operations to sort. It compares the final sequence of visible item identifiers and addition metadata with the intended order. Entries without identifiable metadata cannot be individually distinguished, but still count toward the total. Do not edit the playlist concurrently: snapshots cannot provide an exclusive lock. The program checks the original snapshot before the first move and verifies the complete expected item sequence after every acknowledged reorder, allowing time for delayed reads. Even when Spotify's GET metadata snapshot remains stale, the next request uses the snapshot returned by the latest PUT, and proceeds only after reading the exact expected item order against a stable read snapshot. If the item view has not caught up, it retries reads (not writes) for up to about 50 seconds of waiting per move. A network error, persistent snapshot discrepancy or rate limit can leave a partly sorted playlist; run `--check-order` again before continuing.
 
+## Milestone 4 — annual premiere archive (copy only)
+
+Preview the selected year's candidates:
+
+```bash
+python3 playlist_manager.py PLAYLIST_URL --archive-year 2025 --dry-run
+```
+
+The report lists each candidate, the release date and precision, and excluded unknown-date items. Selection uses Spotify album release year, not date added or original premiere. Reissues may therefore need manual review. Local tracks without a copyable catalog URI block the creation rather than being silently lost.
+
+After reviewing the report, create the archive:
+
+```bash
+python3 playlist_manager.py PLAYLIST_URL --archive-year 2025
+```
+
+The command creates a new private playlist named `Premieres 2025` after confirmation, then copies the selected tracks in newest-first order (including duplicate occurrences). If a playlist with that name already exists, it will not be overwritten. Tracks are appended in batches of at most 100; the full destination sequence is verified after each batch, and the original source order and item identities are checked at the end. New playlist items have new date-added timestamps; the original playlist retains its old addition metadata.
+
+No source playlist mutation is implemented. If creation or copying fails, inspect the archive URL before retrying; the script never retries ambiguous writes and will not automatically fill or overwrite an existing destination.
+
 ## Roadmap
 
-- Preview annual archive candidates and review ambiguous dates.
-- Copy selected tracks to an annual archive and verify them before any separately approved removal from the source.
+- Separate, explicitly approved source cleanup after independent archive verification.
+- Monitor selected artists for new releases.
 
 ## API references
 
 - [Refresh tokens](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens)
 - [PKCE authorization](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow)
 - [Read playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items)
+- [Create playlist](https://developer.spotify.com/personal/documentation/web-api/reference/create-playlist)
+- [List current user's playlists](https://developer.spotify.com/personal/documentation/web-api/reference/get-a-list-of-current-users-playlists)
 - [Add playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/add-items-to-playlist)
 - [Reorder playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/reorder-or-replace-playlists-items)

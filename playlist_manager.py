@@ -1,4 +1,4 @@
-"""Inspect, insert into or chronologically sort Spotify playlists using OAuth PKCE."""
+"""Inspect, insert, sort or archive Spotify playlists using OAuth PKCE."""
 import argparse
 import base64
 from calendar import monthrange
@@ -267,8 +267,7 @@ def get_access_token(client_id, scope, *, reauthorize=False):
     return entry["access_token"]
 
 
-def playlist_items(identifier, token):
-    url = f"{API}/playlists/{identifier}/items?limit=100&additional_types=track,episode"
+def paged_items(url, token):
     seen = set()
     count = 0
     total = None
@@ -292,6 +291,14 @@ def playlist_items(identifier, token):
         url = page.get("next")
     if total is not None and count != total:
         raise RuntimeError("Incomplete playlist read.")
+
+
+def playlist_items(identifier, token):
+    return paged_items(f"{API}/playlists/{identifier}/items?limit=100&additional_types=track,episode", token)
+
+
+def current_user_playlists(token):
+    return paged_items(f"{API}/me/playlists?limit=50", token)
 
 
 def describe(entry):
@@ -632,6 +639,156 @@ def sort_playlist(playlist, token, *, apply=False):
     print(f"Verified: all {len(items)} items retained, in newest-known-release order.")
 
 
+def archive_track_uri(entry):
+    """Return a Spotify catalog track URI that can be copied, or None."""
+    item = entry.get("item", entry.get("track")) or {}
+    if item.get("type") != "track" or item.get("is_local") or entry.get("is_local"):
+        return None
+    original = item.get("linked_from") or {}
+    for uri in (original.get("uri"), item.get("uri")):
+        if isinstance(uri, str) and re.fullmatch(r"spotify:track:[A-Za-z0-9]{22}", uri):
+            return uri
+    identifier = original.get("id") or item.get("id")
+    if isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9]{22}", identifier):
+        return f"spotify:track:{identifier}"
+    return None
+
+
+def archive_candidates(items, year):
+    """Select all known releases of a year, retaining duplicate occurrences."""
+    selected, blocked, unknown = [], [], []
+    for entry in items:
+        interval = release_interval(entry)
+        if interval is None:
+            unknown.append(entry)
+        elif interval[0].year == year and interval[1].year == year:
+            if archive_track_uri(entry) is None:
+                blocked.append(entry)
+            else:
+                selected.append(entry)
+    # The source normally is sorted already; keep equal-date order stable.
+    selected = [selected[index] for index in release_order(selected)]
+    return selected, blocked, unknown
+
+
+def same_archive_order(actual, expected):
+    if len(actual) != len(expected):
+        return False
+    return all(matches_track(entry, track_identifiers(source.get("item", source.get("track")) or {})
+                             | {archive_track_uri(source)})
+               for entry, source in zip(actual, expected))
+
+
+def verify_archive_items(archive, token, expected):
+    """Only retry reads, never an ambiguous creation or add request."""
+    for delay in (0, 1, 2, 4, 8, 15, 20):
+        if delay:
+            print(f"Waiting {delay}s for the archive read to catch up...", flush=True)
+            time.sleep(delay)
+        try:
+            actual = list(playlist_items(archive, token))
+        except SpotifyHTTPError as exc:
+            if exc.status != 404:
+                raise
+            continue
+        if same_archive_order(actual, expected):
+            return
+    raise RuntimeError("Archive contents do not match the expected track occurrences and order.")
+
+
+def archive_year(playlist, year, token, *, apply=False):
+    if not 1 <= year <= 9999:
+        raise ValueError("Invalid archive year.")
+    source = playlist_snapshot(playlist, token)
+    items = list(playlist_items(playlist, token))
+    if playlist_snapshot(playlist, token)["snapshot_id"] != source["snapshot_id"]:
+        raise RuntimeError("Source playlist changed while reading. Run the preview again.")
+    expected_source = [item_identity(entry) for entry in items]
+    selected, blocked, unknown = archive_candidates(items, year)
+    title = f"Premieres {year}"
+    print(f"Source: {source.get('name') or playlist}")
+    print(f"Source URL: https://open.spotify.com/playlist/{playlist}")
+    print(f"Source total: {len(items)}")
+    print(f"Destination: {title} (new private playlist)")
+    print(f"Selected {year} tracks: {len(selected)} (including duplicate occurrences)")
+    for i, entry in enumerate(selected, 1):
+        released, precision, name, artists, url = describe(entry)
+        print(f"  {i:3} | {released} ({precision}) | {artists} — {name} | {url}")
+    print(f"Unknown release dates or non-track items: {len(unknown)} (not selected).")
+    for entry in unknown:
+        _, _, name, artists, url = describe(entry)
+        print(f"  Unknown | {artists} — {name} | {url}")
+    if blocked:
+        print(f"Cannot copy {len(blocked)} known {year} track(s) without usable catalog URIs:")
+        for entry in blocked:
+            released, _, name, artists, url = describe(entry)
+            print(f"  {released} | {artists} — {name} | {url}")
+    print("Selection is based on album release year, not date added or original premiere.")
+    print("The source will remain unchanged; copied tracks receive new date-added timestamps.")
+    if not selected or blocked:
+        print("No archive created: no copyable tracks or blocked candidates. Review the report.")
+        return
+    matches = [p for p in current_user_playlists(token)
+               if p and p.get("name", "").strip().casefold() == title.casefold()]
+    if matches:
+        print("An existing playlist with this name was found; it will not be overwritten:")
+        for match in matches:
+            print(f"  https://open.spotify.com/playlist/{match.get('id', '')}")
+        return
+    if not apply:
+        print("Dry run: nothing changed.")
+        return
+    try:
+        answer = input(f"Create {title} and copy {len(selected)} track occurrence(s)? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Cancelled. Nothing changed.")
+        return
+
+    # Recheck source contents and the name before creating the destination.
+    if playlist_snapshot(playlist, token)["snapshot_id"] != source["snapshot_id"]:
+        raise RuntimeError("Source changed since preview. Run the archive preview again.")
+    if [item_identity(entry) for entry in playlist_items(playlist, token)] != expected_source:
+        raise RuntimeError("Source contents changed since preview. Run the archive preview again.")
+    if any(p and p.get("name", "").strip().casefold() == title.casefold()
+           for p in current_user_playlists(token)):
+        raise RuntimeError("A playlist with the destination name now exists. Nothing created.")
+    try:
+        created = request_json(f"{API}/me/playlists", token=token, payload={
+            "name": title, "public": False,
+            "description": f"Premieres from {year}, archived by album release date.",
+        })
+        destination = playlist_id(created["id"])
+    except (RuntimeError, ValueError, OSError, KeyError) as exc:
+        raise RuntimeError(f"Creation not confirmed: {exc} Check Spotify for {title} before retrying.") from None
+    if destination == playlist:
+        raise RuntimeError("Spotify returned the source playlist ID; refusing to write.")
+    print(f"Created: https://open.spotify.com/playlist/{destination}", flush=True)
+
+    copied = 0
+    try:
+        # A newly created playlist should be empty; guard against unexpected contents.
+        verify_archive_items(destination, token, [])
+        for start in range(0, len(selected), 100):
+            batch = selected[start:start + 100]
+            response = request_json(f"{API}/playlists/{destination}/items", token=token,
+                                    payload={"uris": [archive_track_uri(entry) for entry in batch]})
+            if not response.get("snapshot_id"):
+                raise RuntimeError("Spotify did not return an addition snapshot ID.")
+            copied += len(batch)
+            verify_archive_items(destination, token, selected[:copied])
+            print(f"Copied and verified {copied}/{len(selected)}.", flush=True)
+        if [item_identity(entry) for entry in playlist_items(playlist, token)] != expected_source:
+            raise RuntimeError("Source contents no longer match the original read (possible external edit).")
+    except (RuntimeError, ValueError, OSError, KeyError) as exc:
+        raise RuntimeError(f"Archive not fully verified ({copied} copied items acknowledged): {exc} "
+                           f"Inspect https://open.spotify.com/playlist/{destination} before retrying. "
+                           "No source write was attempted.") from None
+    print(f"Verified archive: {len(selected)} track occurrence(s), in release-date order.")
+    print(f"Verified source: all {len(items)} original items retained, in original order.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("playlist", help="Playlist URL, URI or ID")
@@ -640,24 +797,29 @@ def main(argv=None):
                         help="Track URL, URI or ID to insert by release date (newest first)")
     operation.add_argument("--check-order", action="store_true", help="Verify newest-first release order (read only)")
     operation.add_argument("--sort", action="store_true", help="Sort by release date after confirmation")
-    parser.add_argument("--dry-run", action="store_true", help="Preview insertion or sort with read-only permissions")
+    operation.add_argument("--archive-year", type=int, metavar="YEAR", help="Copy a year into a new private playlist")
+    parser.add_argument("--dry-run", action="store_true", help="Preview insertion, sort or archive with read-only permissions")
     parser.add_argument("--reauthorize", action="store_true",
                         help="Ignore the cached authorization and sign in again")
     args = parser.parse_args(argv)
-    if args.dry_run and not (args.insert or args.sort):
-        parser.error("--dry-run requires --insert or --sort")
+    if args.dry_run and not (args.insert or args.sort or args.archive_year is not None):
+        parser.error("--dry-run requires --insert, --sort or --archive-year")
+    if args.archive_year is not None and not 1 <= args.archive_year <= 9999:
+        parser.error("--archive-year must be between 1 and 9999")
     try:
         identifier = playlist_id(args.playlist)
         selected_track = track_id(args.insert) if args.insert else None
         client_id = os.environ.get("SPOTIFY_CLIENT_ID", "").strip()
         if not client_id:
             raise ValueError("Set SPOTIFY_CLIENT_ID in your terminal first.")
-        scope = WRITE_SCOPE if (selected_track or args.sort) and not args.dry_run else READ_SCOPE
+        scope = WRITE_SCOPE if (selected_track or args.sort or args.archive_year is not None) and not args.dry_run else READ_SCOPE
         token = get_access_token(client_id, scope, reauthorize=args.reauthorize)
         if selected_track:
             insert_track(identifier, selected_track, token, dry_run=args.dry_run)
         elif args.check_order or args.sort:
             sort_playlist(identifier, token, apply=args.sort and not args.dry_run)
+        elif args.archive_year is not None:
+            archive_year(identifier, args.archive_year, token, apply=not args.dry_run)
         else:
             print_report(list(playlist_items(identifier, token)))
     except (ValueError, RuntimeError, OSError, KeyError) as exc:
