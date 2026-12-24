@@ -510,6 +510,33 @@ def playlist_snapshot(playlist, token):
     return result
 
 
+def reconcile_reorder_snapshot(playlist, token, previous, returned, expected):
+    """Wait for Spotify's read view to catch up with an acknowledged reorder.
+
+    If GET reports a different *new* snapshot, use it only after reading the
+    complete expected item sequence and observing the same snapshot both
+    before and after the read. An old or inconsistent view is not safe to
+    use for another position-based request.
+    """
+    delays = (0, 0.5, 1, 2, 4)
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        observed = playlist_snapshot(playlist, token)["snapshot_id"]
+        if observed == returned and returned != previous:
+            return observed
+        if observed == previous:
+            continue
+        actual = list(playlist_items(playlist, token))
+        if playlist_snapshot(playlist, token)["snapshot_id"] != observed:
+            continue
+        if [item_identity(entry) for entry in actual] == expected:
+            print("Reconciled Spotify's snapshot with the verified item order.")
+            return observed
+    raise RuntimeError("Spotify did not expose a consistent post-reorder snapshot; "
+                       "the last acknowledged move may already be applied.")
+
+
 def sort_playlist(playlist, token, *, apply=False):
     target = playlist_snapshot(playlist, token)
     snapshot = target["snapshot_id"]
@@ -561,6 +588,7 @@ def sort_playlist(playlist, token, *, apply=False):
 
     endpoint = f"{API}/playlists/{playlist}/items"
     completed = 0
+    current = [item_identity(entry) for entry in items]
     try:
         for start, before, length in moves:
             # Snapshot IDs identify versions; explicitly check for an external
@@ -573,10 +601,14 @@ def sort_playlist(playlist, token, *, apply=False):
                 "range_length": length,
                 "snapshot_id": snapshot,
             })
-            snapshot = response["snapshot_id"]
-            if not snapshot:
+            returned = response["snapshot_id"]
+            if not returned:
                 raise RuntimeError("Spotify did not return the new snapshot ID.")
             completed += 1
+            block = current[start:start + length]
+            del current[start:start + length]
+            current[before:before] = block
+            snapshot = reconcile_reorder_snapshot(playlist, token, snapshot, returned, current)
             print(f"Reordered block {completed}/{len(moves)}.")
         if playlist_snapshot(playlist, token)["snapshot_id"] != snapshot:
             raise RuntimeError("Playlist changed before verification.")
@@ -590,7 +622,7 @@ def sort_playlist(playlist, token, *, apply=False):
         if expected != observed or release_order(actual) != list(range(len(actual))):
             raise RuntimeError("Final order does not match the proposed release order.")
     except (RuntimeError, ValueError, OSError, KeyError) as exc:
-        raise RuntimeError(f"Sort not fully verified ({completed}/{len(moves)} moves confirmed): "
+        raise RuntimeError(f"Sort not fully verified ({completed}/{len(moves)} moves acknowledged): "
                            f"{exc} Run --check-order before trying again.") from None
     print(f"Verified: all {len(items)} items retained, in newest-known-release order.")
 

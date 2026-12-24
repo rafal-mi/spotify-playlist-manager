@@ -368,11 +368,43 @@ class SortTests(unittest.TestCase):
         with patch.object(pm, "playlist_items", side_effect=[iter(original), iter(original)]), \
              patch.object(pm, "request_json", side_effect=[
                  {"snapshot_id": "old"}, {"snapshot_id": "old"}, {"snapshot_id": "old"},
-                 {"snapshot_id": "new"}, {"snapshot_id": "new"}, {"snapshot_id": "new"},
+                 {"snapshot_id": "new"}, {"snapshot_id": "new"}, {"snapshot_id": "new"}, {"snapshot_id": "new"},
              ]), patch("builtins.input", return_value="y"), \
              contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "Final order does not match"):
                 pm.sort_playlist(self.playlist, "token", apply=True)
+
+    def test_reorder_snapshot_delayed_visibility(self):
+        with patch.object(pm, "playlist_snapshot", side_effect=[
+            {"snapshot_id": "old"}, {"snapshot_id": "new"},
+        ]), patch.object(pm.time, "sleep") as sleep, patch.object(pm, "playlist_items") as items:
+            self.assertEqual(pm.reconcile_reorder_snapshot(self.playlist, "token", "old", "new", []), "new")
+            sleep.assert_called_once_with(0.5)
+            items.assert_not_called()
+
+    def test_reorder_snapshot_different_but_verified(self):
+        items = self.sample()
+        expected = [pm.item_identity(entry) for entry in items]
+        with patch.object(pm, "playlist_snapshot", side_effect=[
+            {"snapshot_id": "visible"}, {"snapshot_id": "visible"},
+        ]), patch.object(pm, "playlist_items", return_value=iter(items)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pm.reconcile_reorder_snapshot(
+                self.playlist, "token", "old", "returned", expected), "visible")
+
+    def test_reorder_snapshot_conflict_not_adopted(self):
+        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "external"}), \
+             patch.object(pm, "playlist_items", side_effect=lambda *args: iter(self.sample())), \
+             patch.object(pm.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "consistent post-reorder snapshot"):
+                pm.reconcile_reorder_snapshot(self.playlist, "token", "old", "returned", [])
+
+    def test_still_old_snapshot_cannot_be_used(self):
+        with patch.object(pm, "playlist_snapshot", return_value={"snapshot_id": "old"}), \
+             patch.object(pm.time, "sleep"), patch.object(pm, "playlist_items") as items:
+            with self.assertRaisesRegex(RuntimeError, "consistent post-reorder snapshot"):
+                pm.reconcile_reorder_snapshot(self.playlist, "token", "old", "new", [])
+            items.assert_not_called()
 
     def test_scope_and_mutation_selection(self):
         with patch.dict(pm.os.environ, {"SPOTIFY_CLIENT_ID": "test"}), \
